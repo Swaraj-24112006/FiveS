@@ -46,6 +46,14 @@ export const AuditWizard: React.FC<AuditWizardProps> = ({
   onInspectPhoto,
 }) => {
   const canSubmitPlanned = user.five_s_role === 'auditor';
+  const allowedShifts = useMemo<ShiftCode[]>(() => {
+    if (user.five_s_shifts.includes('ALL') || user.five_s_shifts.length === 0) {
+      return ['A', 'B', 'C'];
+    }
+    const filtered = (['A', 'B', 'C'] as ShiftCode[]).filter((sh) => user.five_s_shifts.includes(sh));
+    return filtered.length > 0 ? filtered : ['A', 'B', 'C'];
+  }, [user.five_s_shifts]);
+  const defaultShift = allowedShifts.includes(getCurrentIstShift()) ? getCurrentIstShift() : allowedShifts[0];
   const [entryMode, setEntryMode] = useState<'FULL_AUDIT' | 'QUICK_SPOT'>('FULL_AUDIT');
   const [auditType, setAuditType] = useState<AuditType>(
     linkedOccurrence && canSubmitPlanned ? 'PLANNED' : 'RANDOM'
@@ -55,7 +63,7 @@ export const AuditWizard: React.FC<AuditWizardProps> = ({
   const [subLineCode, setSubLineCode] = useState<string>(
     linkedOccurrence?.sub_line || initialSubLineCode || ''
   );
-  const [shift, setShift] = useState<ShiftCode>(linkedOccurrence?.shift || getCurrentIstShift());
+  const [shift, setShift] = useState<ShiftCode>(linkedOccurrence?.shift || defaultShift);
   const [timing, setTiming] = useState<AuditTiming>(linkedOccurrence ? 'Shift-Start' : 'Mid-Shift Spot');
 
   const [questions, setQuestions] = useState<ChecklistQuestion[]>([]);
@@ -263,6 +271,7 @@ export const AuditWizard: React.FC<AuditWizardProps> = ({
         zoneCode={zoneCode}
         subLineCode={subLineCode}
         shift={shift}
+        allowedShifts={allowedShifts}
         timing={timing}
         people={people}
         peopleError={peopleError}

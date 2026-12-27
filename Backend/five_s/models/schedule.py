@@ -48,6 +48,7 @@ class AuditSchedule(models.Model):
     due_time = models.TimeField()
     start_date = models.DateField()
     active = models.BooleanField(default=True)
+    generated_through = models.DateField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -67,6 +68,9 @@ class ScheduleOccurrence(models.Model):
     due_time = models.TimeField()
     due_at = models.DateTimeField(db_index=True)
     shift = models.CharField(max_length=8, choices=SHIFT_CHOICES)
+    auditor_user_id = models.PositiveIntegerField(null=True, blank=True)
+    auditor_username = models.CharField(max_length=150, blank=True, default='', db_index=True)
+    auditor_display_name = models.CharField(max_length=150, blank=True, default='')
     status = models.CharField(
         max_length=16,
         choices=OCCURRENCE_STATUS_CHOICES,
@@ -96,3 +100,10 @@ class ScheduleOccurrence(models.Model):
 
     def __str__(self) -> str:
         return f'{self.schedule.code} {self.due_date} Sh-{self.shift} ({self.status})'
+
+    def save(self, *args, **kwargs):
+        if self.pk is None and not self.auditor_username and self.schedule_id:
+            self.auditor_user_id = self.schedule.auditor_user_id
+            self.auditor_username = self.schedule.auditor_username
+            self.auditor_display_name = self.schedule.auditor_display_name
+        super().save(*args, **kwargs)

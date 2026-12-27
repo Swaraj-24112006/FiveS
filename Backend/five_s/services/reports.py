@@ -10,7 +10,15 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from five_s.constants import ROLE_TEAM_LEADER, SCOPE_ALL, SHIFT_CODES, normalize_factory_code
+from five_s.constants import (
+    ROLE_COORDINATOR,
+    ROLE_MF_MANAGER,
+    ROLE_PLANT_HEAD,
+    ROLE_TEAM_LEADER,
+    SCOPE_ALL,
+    SHIFT_CODES,
+    normalize_factory_code,
+)
 from five_s.models.audit import (
     AUDIT_TYPE_PLANNED,
     AUDIT_TYPE_RANDOM,
@@ -369,7 +377,15 @@ def build_dashboard_summary(*, user, target_date: date, shift_filter: str = 'ALL
             'critical_gate_passed': gate_passed,
             'open_tickets': open_count,
             'escalated_tickets': escalated_count,
-            'latest_audit_id': latest.id if latest else None,
+            'latest_audit_id': (
+                latest.id
+                if latest
+                and (
+                    user.five_s_role in {ROLE_COORDINATOR, ROLE_PLANT_HEAD, ROLE_MF_MANAGER}
+                    or latest.auditor_username == user.username
+                )
+                else None
+            ),
             'latest_audit_type': latest.audit_type if latest else None,
         }
         floor_map.append(cell)
@@ -815,7 +831,7 @@ def generate_daily_csv(*, user, target_date: date, shift_filter: str = 'ALL', no
             occ.schedule.sub_line.code,
             occ.schedule.frequency,
             occ.shift,
-            occ.schedule.auditor_display_name,
+            occ.auditor_display_name,
             '',
             occ.due_time.strftime('%H:%M'),
             occ.status,

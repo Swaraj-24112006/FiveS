@@ -24,6 +24,7 @@ interface AuditHeaderCardProps {
   zoneCode: ZoneCode;
   subLineCode: string;
   shift: ShiftCode;
+  allowedShifts?: ShiftCode[];
   timing: AuditTiming;
   people: ResolvedPeople | null;
   peopleError: string | null;
@@ -48,6 +49,7 @@ export const AuditHeaderCard: React.FC<AuditHeaderCardProps> = ({
   zoneCode,
   subLineCode,
   shift,
+  allowedShifts = ['A', 'B', 'C'],
   timing,
   people,
   peopleError,
@@ -157,9 +159,9 @@ export const AuditHeaderCard: React.FC<AuditHeaderCardProps> = ({
             disabled={auditType === 'PLANNED' && Boolean(selectedOccId)}
             className="w-full min-h-[38px] px-2 text-[11px] font-semibold field-input"
           >
-            <option value="A">Shift A (06:00-14:30)</option>
-            <option value="B">Shift B (14:30-22:30)</option>
-            <option value="C">Shift C (22:30-06:00)</option>
+            <option value="A" disabled={!allowedShifts.includes('A')}>Shift A (06:00-14:30)</option>
+            <option value="B" disabled={!allowedShifts.includes('B')}>Shift B (14:30-22:30)</option>
+            <option value="C" disabled={!allowedShifts.includes('C')}>Shift C (22:30-06:00)</option>
           </select>
         </div>
 

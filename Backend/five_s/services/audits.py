@@ -180,6 +180,8 @@ def submit_audit(payload: dict, user, *, now=None) -> tuple[Audit, bool]:
         except (ScheduleOccurrence.DoesNotExist, ValueError, TypeError) as exc:
             raise ValidationError({'schedule_occurrence_id': 'Schedule occurrence not found.'}) from exc
 
+        if not occurrence.schedule.active:
+            raise ValidationError({'schedule_occurrence_id': 'Cannot submit an audit against an inactive schedule.'})
         if occurrence.status == OCC_COMPLETED or occurrence.audit_id is not None:
             raise WorkflowConflictError('This scheduled audit occurrence has already been completed.')
         if occurrence.schedule.zone_id != zone.id or occurrence.schedule.sub_line_id != sub_line.id:
@@ -202,7 +204,7 @@ def submit_audit(payload: dict, user, *, now=None) -> tuple[Audit, bool]:
             audit_type,
             zone.code,
             shift,
-            schedule_auditor_username=occurrence.schedule.auditor_username,
+            schedule_auditor_username=occurrence.auditor_username,
         )
     else:
         ensure_can_submit_audit(user, audit_type, zone.code, shift)

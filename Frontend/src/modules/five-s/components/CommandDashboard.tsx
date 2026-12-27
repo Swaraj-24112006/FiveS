@@ -20,6 +20,7 @@ interface CommandDashboardProps {
   onOpenTicketClosure: (ticket: CapaTicketItem) => void;
   onInspectPhoto: (opts: { photoId?: string; title: string; subtitle?: string }) => void;
   onNavigateTab: (tab: 'DASHBOARD' | 'LEADERBOARD' | 'AUDIT' | 'PLANNED' | 'CAPA' | 'STANDARDS') => void;
+  canExportCsv?: boolean;
   onExportCsv: () => void;
 }
 
@@ -35,8 +36,10 @@ export const CommandDashboard: React.FC<CommandDashboardProps> = ({
   onOpenTicketClosure,
   onInspectPhoto,
   onNavigateTab,
+  canExportCsv,
   onExportCsv,
 }) => {
+  const showAllFeedLabels = canExportCsv ?? (role === 'coordinator' || role === 'plant_head' || role === 'mf_manager');
   const criticalFailures = useMemo(
     () => audits.filter((a) => !a.critical_gate_passed),
     [audits]
@@ -91,6 +94,7 @@ export const CommandDashboard: React.FC<CommandDashboardProps> = ({
       <PlantVisualAnalytics
         dashboard={dashboard}
         activeView={chartView}
+        canExportCsv={showAllFeedLabels}
         onChangeView={onChangeChartView}
         onSelectSubLine={onStartAuditForSubLine}
         onExportCsv={onExportCsv}
@@ -170,7 +174,7 @@ export const CommandDashboard: React.FC<CommandDashboardProps> = ({
         </Card>
       )}
 
-      <Card title="Zone rollup & Gemba check">
+      <Card title={role === 'plant_head' ? 'Zone rollup & Gemba check' : 'Zone rollup'}>
         <div className="overflow-x-auto">
           <table className="data-table">
             <thead>
@@ -238,7 +242,7 @@ export const CommandDashboard: React.FC<CommandDashboardProps> = ({
       </Card>
 
       <Card
-        title="Recent CAPA tickets"
+        title={showAllFeedLabels ? 'Recent CAPA tickets' : `Your tickets (${tickets.length})`}
         actions={
           <button
             type="button"
@@ -330,7 +334,7 @@ export const CommandDashboard: React.FC<CommandDashboardProps> = ({
         </div>
       </Card>
 
-      <Card title={`Shift audit ledger (${audits.length} audits)`}>
+      <Card title={showAllFeedLabels ? `Shift audit ledger (${audits.length} audits)` : `Your audits (${audits.length})`}>
         <div className="overflow-x-auto max-h-[260px]">
           <table className="data-table">
             <thead>

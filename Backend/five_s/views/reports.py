@@ -11,7 +11,7 @@ from rest_framework.views import APIView
 from five_s.constants import normalize_factory_code
 from five_s.models.audit import Audit
 from five_s.models.gemba import GembaOverride
-from five_s.permissions import HasAnyFiveSRole, IsManagementFiveS, require_scope
+from five_s.permissions import HasAnyFiveSRole, IsDashboardFiveS, IsManagementFiveS, require_scope
 from five_s.services.reports import (
     build_dashboard_summary,
     build_leaderboard,
@@ -133,7 +133,7 @@ class GembaOverrideListCreateView(APIView):
 
 
 class DashboardSummaryView(APIView):
-    permission_classes = [IsManagementFiveS]
+    permission_classes = [IsDashboardFiveS]
 
     def get(self, request):
         target_date, shift_param = _parse_date_and_shift(request)

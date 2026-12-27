@@ -81,41 +81,85 @@ def _desired_occurrence_status(due_date: date, due_at: datetime, *, now_utc: dat
 
 
 @transaction.atomic
-def generate_occurrences(*, now: datetime | None = None, days: int = 14) -> int:
+def generate_occurrences(*, now: datetime | None = None, days: int = 14, schedules_qs=None) -> int:
     """Generate ScheduleOccurrence rows for active schedules over the next `days` days."""
     now_utc = now or timezone.now()
     local_today = to_local_dt(now_utc).date()
     _, current_audit_date = get_current_shift_and_date(now_utc)
-    start_day = min(local_today, current_audit_date)
+    base_today = min(local_today, current_audit_date)
     end_day = local_today + timedelta(days=max(1, days) - 1)
 
     created_count = 0
-    schedules = AuditSchedule.objects.filter(active=True).select_related('zone', 'sub_line')
-    total_days = (end_day - start_day).days + 1
+    schedules = (
+        schedules_qs
+        if schedules_qs is not None
+        else AuditSchedule.objects.filter(active=True)
+    ).select_related('zone', 'sub_line')
     for schedule in schedules:
-        for offset in range(total_days):
-            day = start_day + timedelta(days=offset)
-            if not _schedule_matches_day(schedule, day):
-                continue
-            for occ_shift, occ_due_time in _shifts_and_times_for_schedule(schedule):
-                due_at = compute_due_at_utc(day, occ_due_time, occ_shift)
-                initial_status = _desired_occurrence_status(
-                    day, due_at, now_utc=now_utc, current_audit_date=current_audit_date
-                )
-                _, created = ScheduleOccurrence.objects.get_or_create(
-                    schedule=schedule,
-                    due_date=day,
-                    shift=occ_shift,
-                    defaults={
-                        'due_time': occ_due_time,
-                        'due_at': due_at,
-                        'status': initial_status,
-                        'updated_at': now_utc,
-                    },
-                )
-                if created:
-                    created_count += 1
+        if not schedule.active:
+            continue
+        start_day = (
+            schedule.generated_through + timedelta(days=1)
+            if schedule.generated_through is not None
+            else base_today
+        )
+        total_days = (end_day - start_day).days + 1
+        if total_days > 0:
+            for offset in range(total_days):
+                day = start_day + timedelta(days=offset)
+                if not _schedule_matches_day(schedule, day):
+                    continue
+                for occ_shift, occ_due_time in _shifts_and_times_for_schedule(schedule):
+                    due_at = compute_due_at_utc(day, occ_due_time, occ_shift)
+                    initial_status = _desired_occurrence_status(
+                        day, due_at, now_utc=now_utc, current_audit_date=current_audit_date
+                    )
+                    _, created = ScheduleOccurrence.objects.get_or_create(
+                        schedule=schedule,
+                        due_date=day,
+                        shift=occ_shift,
+                        defaults={
+                            'due_time': occ_due_time,
+                            'due_at': due_at,
+                            'status': initial_status,
+                            'updated_at': now_utc,
+                            'auditor_user_id': schedule.auditor_user_id,
+                            'auditor_username': schedule.auditor_username,
+                            'auditor_display_name': schedule.auditor_display_name,
+                        },
+                    )
+                    if created:
+                        created_count += 1
+        if schedule.generated_through is None or end_day > schedule.generated_through:
+            schedule.generated_through = end_day
+            schedule.save(update_fields=['generated_through'])
     return created_count
+
+
+@transaction.atomic
+def prune_future_uncompleted_occurrences(schedule: AuditSchedule, *, now: datetime | None = None) -> int:
+    """Delete uncompleted occurrences for `schedule` not yet overdue (keep COMPLETED & OVERDUE/past-due)."""
+    now_utc = now or timezone.now()
+    deleted_count, _ = (
+        ScheduleOccurrence.objects.filter(schedule=schedule, due_at__gte=now_utc)
+        .exclude(status__in=[OCC_COMPLETED, OCC_OVERDUE])
+        .delete()
+    )
+    return deleted_count
+
+
+@transaction.atomic
+def reassign_uncompleted_occurrences(schedule: AuditSchedule) -> int:
+    """Propagate schedule auditor changes to uncompleted occurrences without altering completed history."""
+    return (
+        ScheduleOccurrence.objects.filter(schedule=schedule)
+        .exclude(status=OCC_COMPLETED)
+        .update(
+            auditor_user_id=schedule.auditor_user_id,
+            auditor_username=schedule.auditor_username,
+            auditor_display_name=schedule.auditor_display_name,
+        )
+    )
 
 
 @transaction.atomic

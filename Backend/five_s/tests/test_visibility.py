@@ -218,12 +218,17 @@ class RoleVisibilityAndAccessTests(APITestCase):
         self.assertEqual(app_res.status_code, 200)
         self.assertEqual(app_res.json()['status'], 'VERIFIED_CLOSED')
 
-        # 6. Dashboard, leaderboard, and daily CSV return 403 to TL, Supervisor, and Auditor
-        for restricted_token in (self.tl1_token, self.sup1_token, self.aud1_token):
-            self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {restricted_token}')
-            self.assertEqual(self.client.get('/api/v1/five-s/dashboard/summary/?date=2026-12-26').status_code, 403)
+        # 6. Round 2 R2: TL and Supervisor get 200 on dashboard summary (403 on leaderboard & CSV); Auditor gets 403 on all three
+        for dash_token in (self.tl1_token, self.sup1_token):
+            self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {dash_token}')
+            self.assertEqual(self.client.get('/api/v1/five-s/dashboard/summary/?date=2026-12-26').status_code, 200)
             self.assertEqual(self.client.get('/api/v1/five-s/leaderboard/?month=2026-12').status_code, 403)
             self.assertEqual(self.client.get('/api/v1/five-s/reports/daily.csv?date=2026-12-26').status_code, 403)
+
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud1_token}')
+        self.assertEqual(self.client.get('/api/v1/five-s/dashboard/summary/?date=2026-12-26').status_code, 403)
+        self.assertEqual(self.client.get('/api/v1/five-s/leaderboard/?month=2026-12').status_code, 403)
+        self.assertEqual(self.client.get('/api/v1/five-s/reports/daily.csv?date=2026-12-26').status_code, 403)
 
     def test_shift_limited_mf_manager_can_handle_escalated_ticket_in_own_factory_other_shift(self):
         audit_data = self._submit_mf1_audit_by_aud1('vis-b3-1')
@@ -340,3 +345,253 @@ class RoleVisibilityAndAccessTests(APITestCase):
         self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.sup1_token}')
         self.assertEqual(self.client.get('/api/v1/five-s/audits/').json()['results'], [])
         self.assertEqual(self.client.get(f"/api/v1/five-s/audits/{tl_aud.json()['id']}/").status_code, 403)
+
+    def test_r1_all_six_roles_can_submit_random_audit_and_quick_ticket_and_view_own_audit(self):
+        items_all_5 = [{'question_id': q.id, 'score': 5} for q in self.questions]
+        role_tokens = [
+            ('auditor', self.aud1_token, 'aud_1'),
+            ('team_leader', self.tl1_token, 'tl_mf1_a'),
+            ('shift_supervisor', self.sup1_token, 'sup_a'),
+            ('mf_manager', make_jwt(user_id=30, username='mgr_mf1', role='mf_manager', mfs=['MF1'], shifts=['A']), 'mgr_mf1'),
+            ('plant_head', self.ph_mf1_token, 'plant_head'),
+            ('coordinator', self.coord_mf2_token, 'coord_5s'),
+        ]
+        for role_name, token, username in role_tokens:
+            ov_id = self._upload(token, 'overview', 'MF1', 'A')
+            self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+            res = self.client.post(
+                '/api/v1/five-s/audits/',
+                {
+                    'zone': 'MF1',
+                    'sub_line': 'MF1-L1',
+                    'audit_type': 'RANDOM',
+                    'shift': 'A',
+                    'timing': 'Mid-Shift Spot',
+                    'overview_photo_id': ov_id,
+                    'critical_gate_passed': True,
+                    'items': items_all_5,
+                    'client_request_id': f'r1-aud-{role_name}',
+                },
+                format='json',
+            )
+            self.assertEqual(res.status_code, 201, f'{role_name}: {res.content}')
+            aud_id = res.json()['id']
+            self.assertEqual(res.json()['auditor_username'], username)
+            detail_res = self.client.get(f'/api/v1/five-s/audits/{aud_id}/')
+            self.assertEqual(detail_res.status_code, 200, f'{role_name} own audit view failed')
+            listed_ids = [a['id'] for a in self.client.get('/api/v1/five-s/audits/').json()['results']]
+            self.assertIn(aud_id, listed_ids)
+
+            b_id = self._upload(token, 'before', 'MF1', 'A')
+            self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+            q_res = self.client.post(
+                '/api/v1/five-s/tickets/quick/',
+                {
+                    'zone': 'MF1',
+                    'sub_line': 'MF1-L1',
+                    'shift': 'A',
+                    'category': 'SORT',
+                    'before_photo_id': b_id,
+                    'description': f'Quick spot from {role_name}',
+                    'target_tat_hours': 4,
+                    'client_request_id': f'r1-q-{role_name}',
+                },
+                format='json',
+            )
+            self.assertEqual(q_res.status_code, 201, f'{role_name} quick ticket: {q_res.content}')
+
+        # Out-of-scope Random audits & Quick tickets still 403 for constrained tokens
+        ShiftAssignment.objects.create(zone=self.mf1, shift='B', role='team_leader', user_id=14, username='tl_mf1_b', display_name='TL B')
+        ShiftAssignment.objects.create(zone=None, shift='B', role='shift_supervisor', user_id=22, username='sup_b', display_name='Sup B')
+        for bad_token in (self.aud1_token, self.tl1_token, self.sup1_token, self.mgr1_token):
+            self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {bad_token}')
+            self.assertEqual(
+                self.client.post(
+                    '/api/v1/five-s/audits/',
+                    {
+                        'zone': 'MF2',
+                        'sub_line': 'ACT-1',
+                        'audit_type': 'RANDOM',
+                        'shift': 'A',
+                        'timing': 'Mid-Shift Spot',
+                        'overview_photo_id': '00000000-0000-0000-0000-000000000001',
+                        'critical_gate_passed': True,
+                        'items': items_all_5,
+                        'client_request_id': 'r1-oos-aud',
+                    },
+                    format='json',
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(
+                    '/api/v1/five-s/tickets/quick/',
+                    {
+                        'zone': 'MF2',
+                        'sub_line': 'ACT-1',
+                        'shift': 'A',
+                        'category': 'SORT',
+                        'before_photo_id': '00000000-0000-0000-0000-000000000001',
+                        'description': 'Out of scope zone',
+                        'target_tat_hours': 4,
+                    },
+                    format='json',
+                ).status_code,
+                403,
+            )
+        # Shift B rejected for Shift-A TL & Shift-A Supervisor
+        for sh_a_token in (self.tl1_token, self.sup1_token):
+            self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {sh_a_token}')
+            self.assertEqual(
+                self.client.post(
+                    '/api/v1/five-s/audits/',
+                    {
+                        'zone': 'MF1',
+                        'sub_line': 'MF1-L1',
+                        'audit_type': 'RANDOM',
+                        'shift': 'B',
+                        'timing': 'Mid-Shift Spot',
+                        'overview_photo_id': '00000000-0000-0000-0000-000000000001',
+                        'critical_gate_passed': True,
+                        'items': items_all_5,
+                        'client_request_id': 'r1-oos-shift',
+                    },
+                    format='json',
+                ).status_code,
+                403,
+            )
+
+        # PLANNED audits stay restricted to auditor role
+        sched = AuditSchedule.objects.create(
+            code='PLN-R1',
+            zone=self.mf1,
+            sub_line=self.mf1_l1,
+            auditor_user_id=10,
+            auditor_username='tl_mf1_a',
+            auditor_display_name='TL MF1 A',
+            frequency='Daily',
+            shift='A',
+            due_time=time(8, 0),
+            start_date=date(2026, 12, 26),
+            active=True,
+        )
+        occ = ScheduleOccurrence.objects.create(
+            schedule=sched,
+            due_date=date(2026, 12, 26),
+            due_time=time(8, 0),
+            due_at=datetime(2026, 12, 26, 8, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC')),
+            shift='A',
+            status='DUE_TODAY',
+        )
+        ov_tl_pln = self._upload(self.tl1_token, 'overview', 'MF1', 'A')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.tl1_token}')
+        self.assertEqual(
+            self.client.post(
+                '/api/v1/five-s/audits/',
+                {
+                    'zone': 'MF1',
+                    'sub_line': 'MF1-L1',
+                    'audit_type': 'PLANNED',
+                    'shift': 'A',
+                    'timing': 'Shift-Start',
+                    'schedule_occurrence_id': occ.id,
+                    'overview_photo_id': ov_tl_pln,
+                    'critical_gate_passed': True,
+                    'items': items_all_5,
+                    'client_request_id': 'r1-pln-tl-forbidden',
+                },
+                format='json',
+            ).status_code,
+            403,
+        )
+
+    def test_r2_tl_and_supervisor_dashboard_summary_scoped_and_latest_audit_masked(self):
+        ShiftAssignment.objects.create(zone=self.mf1, shift='B', role='team_leader', user_id=14, username='tl_mf1_b', display_name='TL B')
+        ShiftAssignment.objects.create(zone=None, shift='B', role='shift_supervisor', user_id=22, username='sup_b', display_name='Sup B')
+        aud_all_token = make_jwt(user_id=59, username='aud_all', role='auditor', mfs=['ALL'], shifts=['ALL'])
+        items_all_5 = [{'question_id': q.id, 'score': 5} for q in self.questions]
+        fixed_utc = datetime(2026, 12, 26, 8, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+
+        def post_aud(token, zone, sub_line, shift, req_id):
+            ov = self._upload(token, 'overview', zone, shift)
+            self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+            with patch('five_s.services.audits.timezone.now', return_value=fixed_utc):
+                r = self.client.post(
+                    '/api/v1/five-s/audits/',
+                    {
+                        'zone': zone,
+                        'sub_line': sub_line,
+                        'audit_type': 'RANDOM',
+                        'shift': shift,
+                        'timing': 'Mid-Shift Spot',
+                        'overview_photo_id': ov,
+                        'critical_gate_passed': True,
+                        'items': items_all_5,
+                        'client_request_id': req_id,
+                    },
+                    format='json',
+                )
+            self.assertEqual(r.status_code, 201, r.content)
+            return r.json()['id']
+
+        aud1_mf1_a = post_aud(self.aud1_token, 'MF1', 'MF1-L1', 'A', 'r2-a1')
+        tl_mf1_a_self = post_aud(self.tl1_token, 'MF1', 'MF1-L2', 'A', 'r2-tl-self')
+        post_aud(aud_all_token, 'MF1', 'MF1-L1', 'B', 'r2-mf1-b')
+        post_aud(aud_all_token, 'MF2', 'ACT-1', 'A', 'r2-mf2-a')
+
+        # Quick tickets in MF1 B and MF2 A must not leak into TL MF1-A or Sup MF1-A counts
+        for zone, sl, sh, cid in (('MF1', 'MF1-L1', 'B', 'r2-tb'), ('MF2', 'ACT-1', 'A', 'r2-tm2')):
+            bid = self._upload(aud_all_token, 'before', zone, sh)
+            self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {aud_all_token}')
+            self.client.post(
+                '/api/v1/five-s/tickets/quick/',
+                {
+                    'zone': zone,
+                    'sub_line': sl,
+                    'shift': sh,
+                    'category': 'SORT',
+                    'before_photo_id': bid,
+                    'description': f'Issue {cid}',
+                    'target_tat_hours': 4,
+                    'client_request_id': cid,
+                },
+                format='json',
+            )
+
+        # TL MF1-A sees only MF1 cells & only Shift A audits (2), masks aud_1 latest_audit_id, keeps own latest_audit_id
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.tl1_token}')
+        with patch('five_s.services.reports.timezone.now', return_value=fixed_utc):
+            tl_res = self.client.get('/api/v1/five-s/dashboard/summary/?date=2026-12-26')
+            self.assertEqual(tl_res.status_code, 200)
+            tl_dash = tl_res.json()
+            self.assertTrue(all(c['zone'] == 'MF1' for c in tl_dash['floor_map']))
+            self.assertEqual(tl_dash['counts']['audits_today'], 2)
+            self.assertEqual(tl_dash['counts']['open_tickets'], 0)
+            by_sl = {c['sub_line']: c for c in tl_dash['floor_map']}
+            self.assertIsNone(by_sl['MF1-L1']['latest_audit_id'])
+            self.assertEqual(by_sl['MF1-L2']['latest_audit_id'], tl_mf1_a_self)
+            self.assertEqual(self.client.get('/api/v1/five-s/dashboard/summary/?date=2026-12-26&shift=B').status_code, 403)
+            self.assertEqual(self.client.get('/api/v1/five-s/leaderboard/?month=2026-12').status_code, 403)
+            self.assertEqual(self.client.get('/api/v1/five-s/reports/daily.csv?date=2026-12-26').status_code, 403)
+
+        # Shift Supervisor (MF1, Shift A) sees factory summary for Shift A and cannot open aud_1 or tl_mf1_a audits
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.sup1_token}')
+        with patch('five_s.services.reports.timezone.now', return_value=fixed_utc):
+            sup_dash = self.client.get('/api/v1/five-s/dashboard/summary/?date=2026-12-26').json()
+            self.assertEqual(sup_dash['counts']['audits_today'], 2)
+            sup_by_sl = {c['sub_line']: c for c in sup_dash['floor_map']}
+            self.assertIsNone(sup_by_sl['MF1-L1']['latest_audit_id'])
+            self.assertIsNone(sup_by_sl['MF1-L2']['latest_audit_id'])
+            self.assertNotEqual(aud1_mf1_a, tl_mf1_a_self)
+
+        # Shift Supervisor with ALL factories on Shift A sees MF1-A + MF2-A (3 audits), excludes MF1-B
+        sup_all_a = make_jwt(user_id=20, username='sup_a', role='shift_supervisor', mfs=['ALL'], shifts=['A'])
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {sup_all_a}')
+        with patch('five_s.services.reports.timezone.now', return_value=fixed_utc):
+            sup_all_dash = self.client.get('/api/v1/five-s/dashboard/summary/?date=2026-12-26').json()
+            self.assertEqual(sup_all_dash['counts']['audits_today'], 3)
+            self.assertEqual(sup_all_dash['counts']['open_tickets'], 1)
+
+        # Auditor stays 403
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud1_token}')
+        self.assertEqual(self.client.get('/api/v1/five-s/dashboard/summary/?date=2026-12-26').status_code, 403)

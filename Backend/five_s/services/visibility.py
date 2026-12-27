@@ -48,7 +48,7 @@ def visible_audits(user, qs: QuerySet | None = None) -> QuerySet:
     if role == ROLE_AUDITOR:
         return scoped.filter(
             Q(auditor_username=user.username)
-            | Q(schedule_occurrence__schedule__auditor_username=user.username)
+            | Q(schedule_occurrence__auditor_username=user.username)
         )
     if role in {ROLE_SHIFT_SUPERVISOR, ROLE_TEAM_LEADER}:
         return scoped.filter(auditor_username=user.username)
@@ -72,7 +72,7 @@ def visible_tickets(user, qs: QuerySet | None = None) -> QuerySet:
         return scoped.filter(
             Q(initiator_username=user.username)
             | Q(audit__auditor_username=user.username)
-            | Q(audit__schedule_occurrence__schedule__auditor_username=user.username)
+            | Q(audit__schedule_occurrence__auditor_username=user.username)
         )
     if role == ROLE_SHIFT_SUPERVISOR:
         return scoped.filter(

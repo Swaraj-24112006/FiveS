@@ -27,7 +27,7 @@ import { PhotoLightbox } from './components/PhotoLightbox';
 import { PlannedScheduleView } from './components/PlannedScheduleView';
 import type { AnalyticsChartView } from './components/PlantVisualAnalytics';
 import { StandardsConfigView } from './components/StandardsConfigView';
-import { isManagementRole, useFiveSData } from './hooks/useFiveSData';
+import { canViewDashboard, canViewReports, useFiveSData } from './hooks/useFiveSData';
 import type { CapaTicketItem, OccurrenceItem, ShiftCode, ZoneCode } from './types';
 import { getTodayIstDateStr } from './utils/assets';
 
@@ -35,8 +35,9 @@ type ActiveTab = 'DASHBOARD' | 'LEADERBOARD' | 'AUDIT' | 'PLANNED' | 'CAPA' | 'S
 
 export const FiveSModule: React.FC = () => {
   const user = getUser();
-  const canViewManagement = isManagementRole(user?.five_s_role);
-  const [activeTab, setActiveTab] = useState<ActiveTab>(canViewManagement ? 'DASHBOARD' : 'CAPA');
+  const canViewDash = canViewDashboard(user?.five_s_role);
+  const canViewMgmtReports = canViewReports(user?.five_s_role);
+  const [activeTab, setActiveTab] = useState<ActiveTab>(canViewDash ? 'DASHBOARD' : 'CAPA');
   const [chartView, setChartView] = useState<AnalyticsChartView>('FLOOR_MAP');
   const [selectedDate, setSelectedDate] = useState<string>(getTodayIstDateStr());
   const [shiftFilter, setShiftFilter] = useState<ShiftCode | 'ALL'>('ALL');
@@ -74,7 +75,7 @@ export const FiveSModule: React.FC = () => {
   } = useFiveSData(selectedDate, shiftFilter, user?.five_s_role);
 
   const openDashboardChart = (view: AnalyticsChartView) => {
-    if (!canViewManagement) return;
+    if (!canViewDash) return;
     setChartView(view);
     setActiveTab('DASHBOARD');
   };
@@ -157,11 +158,15 @@ export const FiveSModule: React.FC = () => {
             aria-label="Filter shift"
           >
             <option value="ALL">All shifts</option>
-            <option value="A">Shift A</option>
-            <option value="B">Shift B</option>
-            <option value="C">Shift C</option>
+            {(['A', 'B', 'C'] as ShiftCode[])
+              .filter((sh) => user.five_s_shifts.includes('ALL') || user.five_s_shifts.length === 0 || user.five_s_shifts.includes(sh))
+              .map((sh) => (
+                <option key={sh} value={sh}>
+                  Shift {sh}
+                </option>
+              ))}
           </select>
-          {canViewManagement && (
+          {canViewMgmtReports && (
             <Button type="button" size="sm" variant="success" onClick={handleExportCsv}>
               <Download className="w-3.5 h-3.5" /> CSV
             </Button>
@@ -174,7 +179,7 @@ export const FiveSModule: React.FC = () => {
           className="hidden md:flex flex-col w-[205px] shrink-0 border-r py-2.5 px-2 gap-0.5 select-none"
           style={{ backgroundColor: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)', color: 'var(--text-sidebar)' }}
         >
-          {canViewManagement && (
+          {canViewDash && (
             <>
               <div className="px-2.5 py-1 text-[10px] font-bold opacity-70">Views & analytics</div>
               {[
@@ -183,7 +188,9 @@ export const FiveSModule: React.FC = () => {
                 { label: 'Score heat map', icon: <Flame className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'HEAT_MAP', onClick: () => openDashboardChart('HEAT_MAP') },
                 { label: 'Pillar radar', icon: <Radar className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'RADAR', onClick: () => openDashboardChart('RADAR') },
                 { label: 'Trend report', icon: <TrendingUp className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'MNG_TREND', onClick: () => openDashboardChart('MNG_TREND') },
-                { label: 'Leaderboard', icon: <Trophy className="w-3.5 h-3.5" />, active: activeTab === 'LEADERBOARD', onClick: () => setActiveTab('LEADERBOARD') },
+                ...(canViewMgmtReports
+                  ? [{ label: 'Leaderboard', icon: <Trophy className="w-3.5 h-3.5" />, active: activeTab === 'LEADERBOARD', onClick: () => setActiveTab('LEADERBOARD') }]
+                  : []),
               ].map((nav) => (
                 <button
                   key={nav.label}
@@ -202,7 +209,7 @@ export const FiveSModule: React.FC = () => {
               <div className="px-2.5 pt-3 pb-1 text-[10px] font-bold opacity-70">Workflow & audits</div>
             </>
           )}
-          {!canViewManagement && (
+          {!canViewDash && (
             <div className="px-2.5 py-1 text-[10px] font-bold opacity-70">Workflow & audits</div>
           )}
           <button
@@ -302,13 +309,14 @@ export const FiveSModule: React.FC = () => {
                 Retry
               </Button>
             </div>
-          ) : activeTab === 'DASHBOARD' && canViewManagement && dashboard ? (
+          ) : activeTab === 'DASHBOARD' && canViewDash && dashboard ? (
             <CommandDashboard
               role={user.five_s_role}
               dashboard={dashboard}
               audits={audits}
               tickets={tickets}
               chartView={chartView}
+              canExportCsv={canViewMgmtReports}
               onChangeChartView={setChartView}
               onOpenGembaModal={(z) => setGembaZoneCode(z)}
               onStartAuditForSubLine={handleStartAuditForSubLine}
@@ -317,7 +325,7 @@ export const FiveSModule: React.FC = () => {
               onNavigateTab={setActiveTab}
               onExportCsv={handleExportCsv}
             />
-          ) : activeTab === 'LEADERBOARD' && canViewManagement ? (
+          ) : activeTab === 'LEADERBOARD' && canViewMgmtReports ? (
             <LeaderboardView zones={zones} onStartAuditForZone={(z) => handleStartAuditForSubLine(z)} />
           ) : activeTab === 'AUDIT' ? (
             <AuditWizard
@@ -329,7 +337,7 @@ export const FiveSModule: React.FC = () => {
               myDueOccurrences={myDueOccurrences}
               onSubmitted={async () => {
                 setLinkedOccurrence(null);
-                setActiveTab(canViewManagement ? 'DASHBOARD' : 'CAPA');
+                setActiveTab(canViewDash ? 'DASHBOARD' : 'CAPA');
                 await reloadAll();
               }}
               onNotify={notify}
@@ -369,14 +377,21 @@ export const FiveSModule: React.FC = () => {
       </div>
 
       <nav
-        className={`md:hidden fixed bottom-0 inset-x-0 z-30 border-t grid h-[52px] ${canViewManagement ? 'grid-cols-5' : 'grid-cols-4'}`}
+        className={`md:hidden fixed bottom-0 inset-x-0 z-30 border-t grid h-[52px] ${canViewMgmtReports ? 'grid-cols-5' : 'grid-cols-4'}`}
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         aria-label="Mobile navigation"
       >
-        {(canViewManagement
+        {(canViewMgmtReports
           ? [
               { tab: 'DASHBOARD' as const, label: 'Floor', icon: <MapIcon className="w-4 h-4" /> },
               { tab: 'LEADERBOARD' as const, label: 'Leaders', icon: <Trophy className="w-4 h-4" /> },
+              { tab: 'AUDIT' as const, label: 'Audit', icon: <ClipboardCheck className="w-4 h-4" /> },
+              { tab: 'PLANNED' as const, label: 'Planned', icon: <CalendarClock className="w-4 h-4" /> },
+              { tab: 'CAPA' as const, label: `CAPA (${openCapaCount})`, icon: <Wrench className="w-4 h-4" /> },
+            ]
+          : canViewDash
+          ? [
+              { tab: 'DASHBOARD' as const, label: 'Floor', icon: <MapIcon className="w-4 h-4" /> },
               { tab: 'AUDIT' as const, label: 'Audit', icon: <ClipboardCheck className="w-4 h-4" /> },
               { tab: 'PLANNED' as const, label: 'Planned', icon: <CalendarClock className="w-4 h-4" /> },
               { tab: 'CAPA' as const, label: `CAPA (${openCapaCount})`, icon: <Wrench className="w-4 h-4" /> },

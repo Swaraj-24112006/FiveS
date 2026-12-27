@@ -225,6 +225,7 @@ export interface ScheduleItem {
   due_time: string;
   start_date: string;
   active: boolean;
+  generated_through?: string | null;
   completed_count_this_month: number;
   planned_count_this_month: number;
 }
@@ -237,6 +238,7 @@ export interface OccurrenceItem {
   sub_line: string;
   sub_line_name: string;
   frequency: string;
+  auditor_user_id?: number | null;
   auditor_username: string;
   auditor_display_name: string;
   due_date: string;

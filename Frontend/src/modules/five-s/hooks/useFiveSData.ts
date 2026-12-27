@@ -13,8 +13,22 @@ import type {
   ZoneItem,
 } from '../types';
 
-export function isManagementRole(role?: FiveSRole | ''): boolean {
+export function canViewDashboard(role?: FiveSRole | ''): boolean {
+  return (
+    role === 'coordinator' ||
+    role === 'plant_head' ||
+    role === 'mf_manager' ||
+    role === 'shift_supervisor' ||
+    role === 'team_leader'
+  );
+}
+
+export function canViewReports(role?: FiveSRole | ''): boolean {
   return role === 'coordinator' || role === 'plant_head' || role === 'mf_manager';
+}
+
+export function isManagementRole(role?: FiveSRole | ''): boolean {
+  return canViewReports(role);
 }
 
 export function useFiveSData(
@@ -38,7 +52,7 @@ export function useFiveSData(
   const reloadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const canViewDashboard = isManagementRole(role);
+    const canFetchDashboard = canViewDashboard(role);
     try {
       const [
         zonesRes,
@@ -52,7 +66,7 @@ export function useFiveSData(
         myDueRes,
       ] = await Promise.all([
         fiveSApi.getZones(),
-        canViewDashboard
+        canFetchDashboard
           ? fiveSApi.getDashboardSummary(selectedDate, shiftFilter)
           : Promise.resolve(null),
         fiveSApi.getAudits(selectedDate, shiftFilter),

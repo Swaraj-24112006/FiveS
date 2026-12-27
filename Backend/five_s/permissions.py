@@ -65,6 +65,20 @@ class IsManagementFiveS(BasePermission):
         }
 
 
+class IsDashboardFiveS(BasePermission):
+    message = 'Coordinator, Plant Head, Minifactory Manager, Shift Supervisor, or Team Leader role is required.'
+
+    def has_permission(self, request, view) -> bool:
+        user = request.user
+        return _is_stateless_user(user) and getattr(user, 'five_s_role', '') in {
+            ROLE_COORDINATOR,
+            ROLE_PLANT_HEAD,
+            ROLE_MF_MANAGER,
+            ROLE_SHIFT_SUPERVISOR,
+            ROLE_TEAM_LEADER,
+        }
+
+
 class IsPlantHead(BasePermission):
     message = 'Plant Head role is required.'
 
@@ -89,7 +103,7 @@ def ensure_can_submit_audit(user, audit_type: str, zone_code: str, shift: str, s
     require_scope(user, zone_code, shift)
     if audit_type == 'PLANNED':
         require_role(user, ROLE_AUDITOR)
-        if schedule_auditor_username and schedule_auditor_username != user.username:
+        if schedule_auditor_username is not None and schedule_auditor_username != user.username:
             raise PermissionDenied('Planned audits may only be submitted by the assigned auditor.')
 
 

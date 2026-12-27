@@ -5,7 +5,14 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from five_s.constants import SCOPE_ALL, SHIFT_CODES, normalize_factory_code
+from five_s.constants import (
+    ROLE_COORDINATOR,
+    ROLE_MF_MANAGER,
+    ROLE_PLANT_HEAD,
+    SCOPE_ALL,
+    SHIFT_CODES,
+    normalize_factory_code,
+)
 from five_s.models.master import SubLine
 from five_s.models.schedule import (
     FREQ_SHIFT_WISE,
@@ -17,7 +24,11 @@ from five_s.models.schedule import (
 )
 from five_s.permissions import HasAnyFiveSRole, IsCoordinatorOrReadOnlyFiveS, require_scope
 from five_s.services.people import PeopleResolutionError, resolve_auditor_for_schedule
-from five_s.services.schedules import generate_occurrences
+from five_s.services.schedules import (
+    generate_occurrences,
+    prune_future_uncompleted_occurrences,
+    reassign_uncompleted_occurrences,
+)
 from five_s.services.time_utils import to_local_dt
 
 
@@ -42,10 +53,11 @@ class AuditScheduleSerializer(serializers.ModelSerializer):
             'due_time',
             'start_date',
             'active',
+            'generated_through',
             'completed_count_this_month',
             'planned_count_this_month',
         ]
-        read_only_fields = ['code', 'zone', 'auditor_user_id', 'auditor_display_name']
+        read_only_fields = ['code', 'zone', 'auditor_user_id', 'auditor_display_name', 'generated_through']
 
     def validate(self, attrs):
         sub_line = attrs.get('sub_line', getattr(self.instance, 'sub_line', None))
@@ -125,9 +137,7 @@ class ScheduleOccurrenceSerializer(serializers.ModelSerializer):
     sub_line = serializers.CharField(source='schedule.sub_line.code', read_only=True)
     sub_line_name = serializers.CharField(source='schedule.sub_line.name', read_only=True)
     frequency = serializers.CharField(source='schedule.frequency', read_only=True)
-    auditor_username = serializers.CharField(source='schedule.auditor_username', read_only=True)
-    auditor_display_name = serializers.CharField(source='schedule.auditor_display_name', read_only=True)
-    audit_id = serializers.IntegerField(source='audit.id', read_only=True, allow_null=True)
+    audit_id = serializers.SerializerMethodField()
 
     class Meta:
         model = ScheduleOccurrence
@@ -139,6 +149,7 @@ class ScheduleOccurrenceSerializer(serializers.ModelSerializer):
             'sub_line',
             'sub_line_name',
             'frequency',
+            'auditor_user_id',
             'auditor_username',
             'auditor_display_name',
             'due_date',
@@ -148,6 +159,21 @@ class ScheduleOccurrenceSerializer(serializers.ModelSerializer):
             'status',
             'audit_id',
         ]
+
+    def get_audit_id(self, obj: ScheduleOccurrence) -> int | None:
+        if not obj.audit_id:
+            return None
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user is None:
+            return obj.audit_id
+        if getattr(user, 'five_s_role', '') in {ROLE_COORDINATOR, ROLE_PLANT_HEAD, ROLE_MF_MANAGER}:
+            return obj.audit_id
+        if obj.auditor_username == getattr(user, 'username', ''):
+            return obj.audit_id
+        if obj.audit and obj.audit.auditor_username == getattr(user, 'username', ''):
+            return obj.audit_id
+        return None
 
 
 def _scope_occurrence_qs(qs, user):
@@ -184,22 +210,75 @@ class AuditScheduleListCreateView(APIView):
             code=f'PLN-{next_num:03d}',
             zone=sub_line.zone,
         )
-        generate_occurrences()
+        generate_occurrences(
+            now=timezone.now(),
+            schedules_qs=AuditSchedule.objects.filter(pk=schedule.pk),
+        )
+        schedule.refresh_from_db()
         return Response(AuditScheduleSerializer(schedule).data, status=status.HTTP_201_CREATED)
 
 
 class AuditScheduleDetailView(APIView):
     permission_classes = [IsCoordinatorOrReadOnlyFiveS]
 
+    @transaction.atomic
     def patch(self, request, pk: int):
         try:
             schedule = AuditSchedule.objects.select_related('zone', 'sub_line').get(pk=pk)
         except AuditSchedule.DoesNotExist:
             return Response({'detail': 'Schedule not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        now_utc = timezone.now()
+        old_active = schedule.active
+        old_auditor = schedule.auditor_username
+        old_signature = (
+            schedule.frequency,
+            schedule.shift,
+            schedule.due_time,
+            schedule.start_date,
+            schedule.sub_line_id,
+        )
+
         serializer = AuditScheduleSerializer(schedule, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         sub_line = serializer.validated_data.get('sub_line', schedule.sub_line)
         schedule = serializer.save(zone=sub_line.zone)
+
+        new_signature = (
+            schedule.frequency,
+            schedule.shift,
+            schedule.due_time,
+            schedule.start_date,
+            schedule.sub_line_id,
+        )
+
+        if old_auditor != schedule.auditor_username:
+            reassign_uncompleted_occurrences(schedule)
+
+        if old_active and not schedule.active:
+            prune_future_uncompleted_occurrences(schedule, now=now_utc)
+            schedule.generated_through = None
+            schedule.save(update_fields=['generated_through'])
+        elif not old_active and schedule.active:
+            if old_signature != new_signature:
+                prune_future_uncompleted_occurrences(schedule, now=now_utc)
+            schedule.generated_through = None
+            schedule.save(update_fields=['generated_through'])
+            generate_occurrences(
+                now=now_utc,
+                schedules_qs=AuditSchedule.objects.filter(pk=schedule.pk),
+            )
+        elif old_signature != new_signature:
+            prune_future_uncompleted_occurrences(schedule, now=now_utc)
+            schedule.generated_through = None
+            schedule.save(update_fields=['generated_through'])
+            if schedule.active:
+                generate_occurrences(
+                    now=now_utc,
+                    schedules_qs=AuditSchedule.objects.filter(pk=schedule.pk),
+                )
+
+        schedule.refresh_from_db()
         return Response(AuditScheduleSerializer(schedule).data)
 
 
@@ -234,9 +313,9 @@ class OccurrenceListView(APIView):
             qs = qs.filter(due_date=due_date)
 
         if request.query_params.get('mine') == '1':
-            qs = qs.filter(schedule__auditor_username=request.user.username)
+            qs = qs.filter(auditor_username=request.user.username)
 
-        return Response(ScheduleOccurrenceSerializer(qs, many=True).data)
+        return Response(ScheduleOccurrenceSerializer(qs, many=True, context={'request': request}).data)
 
 
 class MyDueOccurrencesView(APIView):
@@ -247,8 +326,8 @@ class MyDueOccurrencesView(APIView):
             'schedule', 'schedule__zone', 'schedule__sub_line', 'audit'
         ).filter(
             schedule__active=True,
-            schedule__auditor_username=request.user.username,
+            auditor_username=request.user.username,
             status__in=[OCC_OVERDUE, OCC_DUE_TODAY],
         )
         qs = _scope_occurrence_qs(qs, request.user).order_by('due_date', 'due_time', 'id')
-        return Response(ScheduleOccurrenceSerializer(qs, many=True).data)
+        return Response(ScheduleOccurrenceSerializer(qs, many=True, context={'request': request}).data)

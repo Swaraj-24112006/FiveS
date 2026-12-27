@@ -725,3 +725,484 @@ class ScheduleAndEscalationJobTests(APITestCase):
         self.assertTrue(stale_ticket.escalated_unverified_by_supervisor)
         self.assertIsNone(stale_ticket.after_photo)
         self.assertEqual(compute_ticket_tat(stale_ticket, now=run_now)['tat_mark'], 100)
+
+    def test_s3_inactive_schedule_blocks_submission_prunes_future_keeps_overdue_and_reactivates_from_today(self):
+        sched = AuditSchedule.objects.create(
+            code='PLN-S3',
+            zone=self.mf1,
+            sub_line=self.l1,
+            auditor_user_id=50,
+            auditor_username='aud_1',
+            auditor_display_name='Auditor 1',
+            frequency='Daily',
+            shift='A',
+            due_time=time(8, 0),
+            start_date=date(2026, 12, 20),
+            active=True,
+        )
+        t_dec20 = datetime(2026, 12, 20, 6, 30, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        call_command('generate_occurrences', now=t_dec20.isoformat())
+        self.assertEqual(ScheduleOccurrence.objects.filter(schedule=sched).count(), 14)
+
+        # Complete Dec 20 occurrence
+        questions = list(ChecklistQuestion.objects.filter(zone__isnull=True, active=True))
+        items = [{'question_id': q.id, 'score': 5} for q in questions]
+        occ_dec20 = ScheduleOccurrence.objects.get(schedule=sched, due_date=date(2026, 12, 20))
+        ov0 = self._upload_overview(self.aud1_token, 'A')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud1_token}')
+        with patch('django.utils.timezone.now', return_value=t_dec20):
+            r0 = self.client.post(
+                '/api/v1/five-s/audits/',
+                {
+                    'zone': 'MF1',
+                    'sub_line': 'MF1-L1',
+                    'audit_type': 'PLANNED',
+                    'shift': 'A',
+                    'timing': 'Shift-Start',
+                    'schedule_occurrence_id': occ_dec20.id,
+                    'overview_photo_id': ov0,
+                    'critical_gate_passed': True,
+                    'items': items,
+                    'client_request_id': 's3-dec20',
+                },
+                format='json',
+            )
+        self.assertEqual(r0.status_code, 201, r0.content)
+
+        # At Dec 22 10:00 IST -> mark Dec 21 and Dec 22 OVERDUE
+        t_dec22 = datetime(2026, 12, 22, 10, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        call_command('mark_overdue', now=t_dec22.isoformat())
+
+        # Deactivate schedule -> keeps Dec 20 COMPLETED + Dec 21/22 OVERDUE; deletes Dec 23..Jan 02 future uncompleted rows
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.coord_token}')
+        with patch('django.utils.timezone.now', return_value=t_dec22):
+            deact_res = self.client.patch(
+                f'/api/v1/five-s/schedules/{sched.id}/',
+                {'active': False},
+                format='json',
+            )
+        self.assertEqual(deact_res.status_code, 200, deact_res.content)
+        kept_dates = sorted(
+            ScheduleOccurrence.objects.filter(schedule=sched).values_list('due_date', flat=True)
+        )
+        self.assertEqual(kept_dates, [date(2026, 12, 20), date(2026, 12, 21), date(2026, 12, 22)])
+
+        # Submitting kept OVERDUE occurrence while schedule is inactive must be rejected (400)
+        occ_dec22 = ScheduleOccurrence.objects.get(schedule=sched, due_date=date(2026, 12, 22))
+        self.assertEqual(occ_dec22.status, 'OVERDUE')
+        ov_bad = self._upload_overview(self.aud1_token, 'A')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud1_token}')
+        with patch('django.utils.timezone.now', return_value=t_dec22):
+            r_inactive = self.client.post(
+                '/api/v1/five-s/audits/',
+                {
+                    'zone': 'MF1',
+                    'sub_line': 'MF1-L1',
+                    'audit_type': 'PLANNED',
+                    'shift': 'A',
+                    'timing': 'Shift-Start',
+                    'schedule_occurrence_id': occ_dec22.id,
+                    'overview_photo_id': ov_bad,
+                    'critical_gate_passed': True,
+                    'items': items,
+                    'client_request_id': 's3-inactive-reject',
+                },
+                format='json',
+            )
+        self.assertEqual(r_inactive.status_code, 400)
+
+        # Reactivate at Jan 10 07:00 IST -> generates Jan 10..Jan 23 only, NO backfill of inactive Dec 23..Jan 09 gap
+        t_jan10 = datetime(2027, 1, 10, 7, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.coord_token}')
+        with patch('django.utils.timezone.now', return_value=t_jan10):
+            react_res = self.client.patch(
+                f'/api/v1/five-s/schedules/{sched.id}/',
+                {'active': True},
+                format='json',
+            )
+        self.assertEqual(react_res.status_code, 200, react_res.content)
+        self.assertFalse(
+            ScheduleOccurrence.objects.filter(
+                schedule=sched,
+                due_date__gt=date(2026, 12, 22),
+                due_date__lt=date(2027, 1, 10),
+            ).exists()
+        )
+        self.assertTrue(ScheduleOccurrence.objects.filter(schedule=sched, due_date=date(2027, 1, 10)).exists())
+        self.assertEqual(
+            ScheduleOccurrence.objects.filter(schedule=sched, due_date__gte=date(2027, 1, 10)).count(),
+            14,
+        )
+
+        # Direct inactive check: even a DUE_TODAY occurrence linked to an inactive schedule is rejected
+        sched_inact = AuditSchedule.objects.create(
+            code='PLN-S3-DIRECT',
+            zone=self.mf1,
+            sub_line=self.l2,
+            auditor_user_id=50,
+            auditor_username='aud_1',
+            auditor_display_name='Auditor 1',
+            frequency='Daily',
+            shift='A',
+            due_time=time(9, 0),
+            start_date=date(2026, 12, 20),
+            active=False,
+        )
+        occ_direct = ScheduleOccurrence.objects.create(
+            schedule=sched_inact,
+            due_date=date(2027, 1, 10),
+            due_time=time(9, 0),
+            due_at=datetime(2027, 1, 10, 9, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC')),
+            shift='A',
+            status='DUE_TODAY',
+            auditor_user_id=50,
+            auditor_username='aud_1',
+            auditor_display_name='Auditor 1',
+        )
+        ov_direct = self._upload_overview(self.aud1_token, 'A')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud1_token}')
+        with patch('django.utils.timezone.now', return_value=t_jan10):
+            r_direct = self.client.post(
+                '/api/v1/five-s/audits/',
+                {
+                    'zone': 'MF1',
+                    'sub_line': 'MF1-L2',
+                    'audit_type': 'PLANNED',
+                    'shift': 'A',
+                    'timing': 'Shift-Start',
+                    'schedule_occurrence_id': occ_direct.id,
+                    'overview_photo_id': ov_direct,
+                    'critical_gate_passed': True,
+                    'items': items,
+                    'client_request_id': 's3-direct-inactive',
+                },
+                format='json',
+            )
+        self.assertEqual(r_direct.status_code, 400)
+
+    def test_s1_watermark_backfills_long_job_gap_across_months_and_handles_legacy_null_watermark(self):
+        sched_daily = AuditSchedule.objects.create(
+            code='PLN-S1D',
+            zone=self.mf1,
+            sub_line=self.l1,
+            auditor_user_id=50,
+            auditor_username='aud_1',
+            auditor_display_name='Auditor 1',
+            frequency='Daily',
+            shift='A',
+            due_time=time(8, 0),
+            start_date=date(2026, 12, 28),
+            active=True,
+        )
+        sched_weekly = AuditSchedule.objects.create(
+            code='PLN-S1W',
+            zone=self.mf1,
+            sub_line=self.l2,
+            auditor_user_id=50,
+            auditor_username='aud_1',
+            auditor_display_name='Auditor 1',
+            frequency='Weekly',
+            shift='A',
+            due_time=time(8, 0),
+            start_date=date(2026, 12, 28),
+            active=True,
+        )
+
+        t_dec28 = datetime(2026, 12, 28, 7, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        call_command('generate_occurrences', now=t_dec28.isoformat())
+        sched_daily.refresh_from_db()
+        sched_weekly.refresh_from_db()
+        self.assertEqual(sched_daily.generated_through, date(2027, 1, 10))
+        self.assertEqual(sched_weekly.generated_through, date(2027, 1, 10))
+        self.assertEqual(ScheduleOccurrence.objects.filter(schedule=sched_daily).count(), 14)
+        self.assertEqual(ScheduleOccurrence.objects.filter(schedule=sched_weekly).count(), 2)  # Dec 28, Jan 04
+
+        # Job skips 45 days until 2027-02-25 07:00 IST -> must backfill Jan 11..Feb 24 cleanly across Jan->Feb->Mar
+        t_feb25 = datetime(2027, 2, 25, 7, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        call_command('generate_occurrences', now=t_feb25.isoformat())
+        sched_daily.refresh_from_db()
+        sched_weekly.refresh_from_db()
+        self.assertEqual(sched_daily.generated_through, date(2027, 3, 10))
+        # Dec 28..Mar 10 = 73 calendar days
+        self.assertEqual(ScheduleOccurrence.objects.filter(schedule=sched_daily).count(), 73)
+        self.assertEqual(
+            ScheduleOccurrence.objects.filter(
+                schedule=sched_daily,
+                due_date__gte=date(2027, 1, 11),
+                due_date__lt=date(2027, 2, 25),
+                status='OVERDUE',
+            ).count(),
+            45,
+        )
+        self.assertEqual(
+            ScheduleOccurrence.objects.get(schedule=sched_daily, due_date=date(2027, 2, 25)).status,
+            'DUE_TODAY',
+        )
+        # Weekly Dec 28 + 7k days up to Mar 10: Dec 28, Jan 4, Jan 11, Jan 18, Jan 25, Feb 1, Feb 8, Feb 15, Feb 22, Mar 1, Mar 8 = 11
+        weekly_dates = list(
+            ScheduleOccurrence.objects.filter(schedule=sched_weekly).order_by('due_date').values_list('due_date', flat=True)
+        )
+        self.assertEqual(len(weekly_dates), 11)
+        self.assertEqual(ScheduleOccurrence.objects.get(schedule=sched_weekly, due_date=date(2027, 2, 1)).status, 'OVERDUE')
+
+        # Existing/legacy row with generated_through=None and old start_date starts from current operational audit date (no historical backfill)
+        legacy_sched = AuditSchedule.objects.create(
+            code='PLN-S1LEG',
+            zone=self.mf1,
+            sub_line=self.l1,
+            auditor_user_id=50,
+            auditor_username='aud_1',
+            auditor_display_name='Auditor 1',
+            frequency='Daily',
+            shift='C',
+            due_time=time(23, 0),
+            start_date=date(2026, 11, 1),
+            active=True,
+            generated_through=None,
+        )
+        # 2027-02-25 01:15 IST -> current operational audit date is 2027-02-24
+        t_shift_c = datetime(2027, 2, 25, 1, 15, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        call_command('generate_occurrences', now=t_shift_c.isoformat())
+        legacy_sched.refresh_from_db()
+        self.assertEqual(legacy_sched.generated_through, date(2027, 3, 10))
+        leg_dates = list(
+            ScheduleOccurrence.objects.filter(schedule=legacy_sched).order_by('due_date').values_list('due_date', flat=True)
+        )
+        self.assertEqual(leg_dates[0], date(2027, 2, 24))
+        self.assertEqual(leg_dates[-1], date(2027, 3, 10))
+
+    def test_s2_reassignment_preserves_completed_auditor_history_visibility_and_updates_open_occurrences(self):
+        ShiftAssignment.objects.create(zone=self.mf1, shift='ALL', role='auditor', user_id=50, username='aud_1', display_name='Auditor 1')
+        ShiftAssignment.objects.create(zone=self.mf1, shift='ALL', role='auditor', user_id=51, username='aud_2', display_name='Auditor 2')
+
+        sched = AuditSchedule.objects.create(
+            code='PLN-S2',
+            zone=self.mf1,
+            sub_line=self.l1,
+            auditor_user_id=50,
+            auditor_username='aud_1',
+            auditor_display_name='Auditor 1',
+            frequency='Daily',
+            shift='A',
+            due_time=time(8, 0),
+            start_date=date(2026, 12, 25),
+            active=True,
+        )
+        t_dec25 = datetime(2026, 12, 25, 7, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        call_command('generate_occurrences', now=t_dec25.isoformat(), days=3)
+
+        occ25 = ScheduleOccurrence.objects.get(schedule=sched, due_date=date(2026, 12, 25))
+        occ26 = ScheduleOccurrence.objects.get(schedule=sched, due_date=date(2026, 12, 26))
+        occ27 = ScheduleOccurrence.objects.get(schedule=sched, due_date=date(2026, 12, 27))
+        self.assertEqual(occ25.auditor_username, 'aud_1')
+
+        # aud_1 completes Dec 25 with a score=2 deviation -> creates Audit + CAPA ticket
+        questions = list(ChecklistQuestion.objects.filter(zone__isnull=True, active=True))
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud1_token}')
+        ov25 = self._upload_overview(self.aud1_token, 'A')
+        with patch('five_s.services.photos.get_storage_backend', return_value=self.fake_storage):
+            b_res = self.client.post(
+                '/api/v1/five-s/photos/',
+                {'file': SimpleUploadedFile('b25.jpg', make_image_bytes('JPEG'), content_type='image/jpeg'), 'kind': 'before', 'zone': 'MF1', 'shift': 'A'},
+                format='multipart',
+            )
+        items_dev = [
+            {
+                'question_id': q.id,
+                'score': 2 if idx == 0 else 5,
+                **({'before_photo_id': b_res.json()['id'], 'note': 'Deviation on line 1'} if idx == 0 else {}),
+            }
+            for idx, q in enumerate(questions)
+        ]
+        with patch('django.utils.timezone.now', return_value=t_dec25):
+            sub_res = self.client.post(
+                '/api/v1/five-s/audits/',
+                {
+                    'zone': 'MF1',
+                    'sub_line': 'MF1-L1',
+                    'audit_type': 'PLANNED',
+                    'shift': 'A',
+                    'timing': 'Shift-Start',
+                    'schedule_occurrence_id': occ25.id,
+                    'overview_photo_id': ov25,
+                    'critical_gate_passed': True,
+                    'items': items_dev,
+                    'client_request_id': 's2-aud1-25',
+                },
+                format='json',
+            )
+        self.assertEqual(sub_res.status_code, 201, sub_res.content)
+        aud25_id = sub_res.json()['id']
+        ticket25_id = sub_res.json()['tickets'][0]['id']
+
+        # Mark Dec 26 OVERDUE at Dec 26 10:00
+        t_dec26 = datetime(2026, 12, 26, 10, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        call_command('mark_overdue', now=t_dec26.isoformat())
+
+        # Reassign schedule from aud_1 to aud_2
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.coord_token}')
+        with patch('django.utils.timezone.now', return_value=t_dec26):
+            r_patch = self.client.patch(
+                f'/api/v1/five-s/schedules/{sched.id}/',
+                {'auditor_username': 'aud_2'},
+                format='json',
+            )
+        self.assertEqual(r_patch.status_code, 200, r_patch.content)
+
+        occ25.refresh_from_db()
+        occ26.refresh_from_db()
+        occ27.refresh_from_db()
+        self.assertEqual(occ25.auditor_username, 'aud_1')
+        self.assertEqual(occ25.auditor_display_name, 'Auditor 1')
+        self.assertEqual(occ26.auditor_user_id, 51)
+        self.assertEqual(occ26.auditor_username, 'aud_2')
+        self.assertEqual(occ26.auditor_display_name, 'Auditor 2')
+        self.assertEqual(occ27.auditor_username, 'aud_2')
+
+        # aud_1 retains visibility of completed audit, CAPA ticket, and completed occurrence (mine=1), but NOT open occs
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud1_token}')
+        self.assertEqual(self.client.get(f'/api/v1/five-s/audits/{aud25_id}/').status_code, 200)
+        self.assertEqual(self.client.get(f'/api/v1/five-s/tickets/{ticket25_id}/').status_code, 200)
+        aud1_mine = self.client.get('/api/v1/five-s/occurrences/?mine=1').json()
+        self.assertEqual([o['id'] for o in aud1_mine], [occ25.id])
+        self.assertEqual(aud1_mine[0]['auditor_username'], 'aud_1')
+        self.assertEqual(self.client.get('/api/v1/five-s/occurrences/my-due/').json(), [])
+
+        # Old auditor cannot submit Dec 26 anymore
+        ov_old_try = self._upload_overview(self.aud1_token, 'A')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud1_token}')
+        with patch('django.utils.timezone.now', return_value=t_dec26):
+            self.assertEqual(
+                self.client.post(
+                    '/api/v1/five-s/audits/',
+                    {
+                        'zone': 'MF1',
+                        'sub_line': 'MF1-L1',
+                        'audit_type': 'PLANNED',
+                        'shift': 'A',
+                        'timing': 'Shift-Start',
+                        'schedule_occurrence_id': occ26.id,
+                        'overview_photo_id': ov_old_try,
+                        'critical_gate_passed': True,
+                        'items': [{'question_id': q.id, 'score': 5} for q in questions],
+                        'client_request_id': 's2-old-forbidden',
+                    },
+                    format='json',
+                ).status_code,
+                403,
+            )
+
+        # aud_2 sees open reassigned occurrences (not aud_1's completed Dec 25), cannot view Dec 25 audit/ticket, CAN submit Dec 26
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud2_token}')
+        aud2_mine = self.client.get('/api/v1/five-s/occurrences/?mine=1').json()
+        self.assertEqual([o['id'] for o in aud2_mine], [occ26.id, occ27.id])
+        aud2_due = self.client.get('/api/v1/five-s/occurrences/my-due/').json()
+        self.assertEqual([o['id'] for o in aud2_due], [occ26.id])
+        self.assertEqual(self.client.get(f'/api/v1/five-s/audits/{aud25_id}/').status_code, 403)
+        self.assertEqual(self.client.get(f'/api/v1/five-s/tickets/{ticket25_id}/').status_code, 403)
+
+        ov_new = self._upload_overview(self.aud2_token, 'A')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud2_token}')
+        with patch('django.utils.timezone.now', return_value=t_dec26):
+            r_new_ok = self.client.post(
+                '/api/v1/five-s/audits/',
+                {
+                    'zone': 'MF1',
+                    'sub_line': 'MF1-L1',
+                    'audit_type': 'PLANNED',
+                    'shift': 'A',
+                    'timing': 'Shift-Start',
+                    'schedule_occurrence_id': occ26.id,
+                    'overview_photo_id': ov_new,
+                    'critical_gate_passed': True,
+                    'items': [{'question_id': q.id, 'score': 5} for q in questions],
+                    'client_request_id': 's2-new-ok',
+                },
+                format='json',
+            )
+        self.assertEqual(r_new_ok.status_code, 201, r_new_ok.content)
+
+    def test_s4_schedule_param_edits_prune_future_uncompleted_and_regenerate_preserving_completed_and_overdue(self):
+        ShiftAssignment.objects.create(zone=self.mf1, shift='ALL', role='auditor', user_id=50, username='aud_1', display_name='Auditor 1')
+        sched = AuditSchedule.objects.create(
+            code='PLN-S4',
+            zone=self.mf1,
+            sub_line=self.l1,
+            auditor_user_id=50,
+            auditor_username='aud_1',
+            auditor_display_name='Auditor 1',
+            frequency='Daily',
+            shift='A',
+            due_time=time(8, 0),
+            start_date=date(2026, 12, 20),
+            active=True,
+        )
+        t_dec20 = datetime(2026, 12, 20, 7, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        call_command('generate_occurrences', now=t_dec20.isoformat())
+
+        questions = list(ChecklistQuestion.objects.filter(zone__isnull=True, active=True))
+        items_all_5 = [{'question_id': q.id, 'score': 5} for q in questions]
+        occ20 = ScheduleOccurrence.objects.get(schedule=sched, due_date=date(2026, 12, 20))
+        ov20 = self._upload_overview(self.aud1_token, 'A')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud1_token}')
+        with patch('django.utils.timezone.now', return_value=t_dec20):
+            self.assertEqual(
+                self.client.post(
+                    '/api/v1/five-s/audits/',
+                    {
+                        'zone': 'MF1',
+                        'sub_line': 'MF1-L1',
+                        'audit_type': 'PLANNED',
+                        'shift': 'A',
+                        'timing': 'Shift-Start',
+                        'schedule_occurrence_id': occ20.id,
+                        'overview_photo_id': ov20,
+                        'critical_gate_passed': True,
+                        'items': items_all_5,
+                        'client_request_id': 's4-dec20',
+                    },
+                    format='json',
+                ).status_code,
+                201,
+            )
+
+        # Advance to Dec 21 10:00 -> Dec 21 (08:00) becomes OVERDUE; Dec 22..Jan 02 remain UPCOMING
+        t_dec21 = datetime(2026, 12, 21, 10, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        call_command('mark_overdue', now=t_dec21.isoformat())
+
+        # Edit 1: Change frequency from Daily -> Weekly starting Dec 22 at 11:00
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.coord_token}')
+        with patch('django.utils.timezone.now', return_value=t_dec21):
+            edit1 = self.client.patch(
+                f'/api/v1/five-s/schedules/{sched.id}/',
+                {'frequency': 'Weekly', 'start_date': '2026-12-22', 'due_time': '11:00'},
+                format='json',
+            )
+        self.assertEqual(edit1.status_code, 200, edit1.content)
+        dates_after_edit1 = list(
+            ScheduleOccurrence.objects.filter(schedule=sched).order_by('due_date').values_list('due_date', flat=True)
+        )
+        # Kept Dec 20 COMPLETED + Dec 21 OVERDUE (at 08:00), deleted Dec 23..28 Daily rows, created Weekly Dec 22, Dec 29 at 11:00
+        self.assertEqual(
+            dates_after_edit1,
+            [date(2026, 12, 20), date(2026, 12, 21), date(2026, 12, 22), date(2026, 12, 29)],
+        )
+        self.assertEqual(ScheduleOccurrence.objects.get(schedule=sched, due_date=date(2026, 12, 21)).status, 'OVERDUE')
+        self.assertEqual(ScheduleOccurrence.objects.get(schedule=sched, due_date=date(2026, 12, 21)).due_time, time(8, 0))
+        self.assertEqual(ScheduleOccurrence.objects.get(schedule=sched, due_date=date(2026, 12, 22)).due_time, time(11, 0))
+
+        # Edit 2: Switch shift A -> B, due_time 16:00, sub_line MF1-L2, Daily starting Dec 21
+        with patch('django.utils.timezone.now', return_value=t_dec21):
+            edit2 = self.client.patch(
+                f'/api/v1/five-s/schedules/{sched.id}/',
+                {'frequency': 'Daily', 'shift': 'B', 'due_time': '16:00', 'sub_line': 'MF1-L2', 'start_date': '2026-12-21'},
+                format='json',
+            )
+        self.assertEqual(edit2.status_code, 200, edit2.content)
+        # Dec 20 (Sh A COMPLETED) & Dec 21 (Sh A OVERDUE) kept; Dec 22/29 Sh A deleted; Dec 21..Jan 03 Sh B created
+        self.assertTrue(ScheduleOccurrence.objects.filter(schedule=sched, due_date=date(2026, 12, 21), shift='A', status='OVERDUE').exists())
+        self.assertFalse(ScheduleOccurrence.objects.filter(schedule=sched, due_date=date(2026, 12, 22), shift='A').exists())
+        occ_b21 = ScheduleOccurrence.objects.get(schedule=sched, due_date=date(2026, 12, 21), shift='B')
+        self.assertEqual(occ_b21.status, 'DUE_TODAY')
+        self.assertEqual(occ_b21.due_time, time(16, 0))
+        self.assertEqual(ScheduleOccurrence.objects.filter(schedule=sched, shift='B').count(), 14)

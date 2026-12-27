@@ -13,6 +13,7 @@ export type AnalyticsChartView = 'FLOOR_MAP' | 'BAR_STATUS' | 'HEAT_MAP' | 'RADA
 interface PlantVisualAnalyticsProps {
   dashboard: DashboardSummary;
   activeView: AnalyticsChartView;
+  canExportCsv?: boolean;
   onChangeView: (view: AnalyticsChartView) => void;
   onSelectSubLine: (zone: ZoneCode, subLineCode: string) => void;
   onExportCsv: () => void;
@@ -21,6 +22,7 @@ interface PlantVisualAnalyticsProps {
 export const PlantVisualAnalytics: React.FC<PlantVisualAnalyticsProps> = ({
   dashboard,
   activeView,
+  canExportCsv = true,
   onChangeView,
   onSelectSubLine,
   onExportCsv,
@@ -51,10 +53,12 @@ export const PlantVisualAnalytics: React.FC<PlantVisualAnalyticsProps> = ({
               </Button>
             ))}
           </div>
-          <Button type="button" size="sm" variant="primary" onClick={onExportCsv}>
-            <Printer className="w-3.5 h-3.5" />
-            Export CSV
-          </Button>
+          {canExportCsv && (
+            <Button type="button" size="sm" variant="primary" onClick={onExportCsv}>
+              <Printer className="w-3.5 h-3.5" />
+              Export CSV
+            </Button>
+          )}
         </div>
       }
     >
