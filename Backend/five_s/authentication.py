@@ -9,6 +9,9 @@ from rest_framework.exceptions import AuthenticationFailed
 
 from five_s.constants import (
     FIVE_S_ROLES,
+    ROLE_COORDINATOR,
+    ROLE_MF_MANAGER,
+    ROLE_PLANT_HEAD,
     SCOPE_ALL,
     normalize_factory_code,
     normalize_scope_list,
@@ -114,6 +117,12 @@ class StatelessJWTAuthentication(BaseAuthentication):
         display_name = str(payload.get('display_name') or username).strip()
         mfs = normalize_scope_list(payload.get('five_s_mfs'), is_factory=True)
         shifts = normalize_scope_list(payload.get('five_s_shifts'), is_factory=False)
+
+        if role in {ROLE_COORDINATOR, ROLE_PLANT_HEAD}:
+            mfs = (SCOPE_ALL,)
+            shifts = (SCOPE_ALL,)
+        elif role == ROLE_MF_MANAGER:
+            shifts = (SCOPE_ALL,)
 
         user = StatelessJWTUser(
             user_id=user_id,

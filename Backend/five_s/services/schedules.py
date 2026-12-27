@@ -3,11 +3,12 @@
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
 from five_s.constants import SHIFT_A, SHIFT_B, SHIFT_C, SHIFT_CODES
-from five_s.models.audit import CAPA_STATUS_OPEN, CapaTicket
+from five_s.models.audit import CAPA_STATUS_OPEN, CAPA_STATUS_PENDING_VERIFY, CapaTicket
 from five_s.models.schedule import (
     FREQ_BI_WEEKLY,
     FREQ_DAILY,
@@ -138,16 +139,16 @@ def mark_overdue(*, now: datetime | None = None) -> int:
 
 
 def escalate_overdue(*, now: datetime | None = None) -> int:
-    """Escalate OPEN_PENDING_CLOSURE tickets once both shift end and target time have passed."""
+    """Escalate overdue OPEN_PENDING_CLOSURE and unverified PENDING_VERIFICATION tickets after shift end."""
     now_utc = now or timezone.now()
     escalated_count = 0
 
-    candidates = (
+    open_candidates = (
         CapaTicket.objects.filter(status=CAPA_STATUS_OPEN, target_closure_at__lt=now_utc)
         .select_related('zone')
         .order_by('id')
     )
-    for ticket in candidates:
+    for ticket in open_candidates:
         shift_end = get_shift_end_utc(ticket.date, ticket.shift)
         if now_utc > shift_end and now_utc > ticket.target_closure_at:
             escalate_ticket(
@@ -160,4 +161,32 @@ def escalate_overdue(*, now: datetime | None = None) -> int:
                 now=now_utc,
             )
             escalated_count += 1
+
+    grace_hours = float(getattr(settings, 'FIVE_S_VERIFY_GRACE_HOURS', 2))
+    grace_delta = timedelta(hours=grace_hours)
+    pending_cutoff = now_utc - grace_delta
+    verify_candidates = (
+        CapaTicket.objects.filter(
+            status=CAPA_STATUS_PENDING_VERIFY,
+            after_submitted_at__isnull=False,
+            after_submitted_at__lt=pending_cutoff,
+        )
+        .select_related('zone')
+        .order_by('id')
+    )
+    for ticket in verify_candidates:
+        shift_end = get_shift_end_utc(ticket.date, ticket.shift)
+        if now_utc > shift_end and now_utc > (ticket.after_submitted_at + grace_delta):
+            escalate_ticket(
+                ticket.id,
+                reason=(
+                    f'Auto-escalated by system: Shift {ticket.shift} Supervisor did not verify '
+                    f'within {grace_hours:g}h grace period after Shift {ticket.shift} ended.'
+                ),
+                is_system=True,
+                from_verification_timeout=True,
+                now=now_utc,
+            )
+            escalated_count += 1
+
     return escalated_count

@@ -1,6 +1,10 @@
 from django.core.management.base import BaseCommand, CommandError
 
-from five_s.services.seed_data import import_assignments_csv, run_seed_five_s
+from five_s.services.seed_data import (
+    import_assignments_csv,
+    run_seed_five_s,
+    seed_dev_auditor_assignment,
+)
 
 
 class Command(BaseCommand):
@@ -13,6 +17,12 @@ class Command(BaseCommand):
             default='',
             help='Optional path to owner-supplied CSV of ShiftAssignment rows.',
         )
+        parser.add_argument(
+            '--with-dev-auditor',
+            action='store_true',
+            default=False,
+            help='Local standalone dev only: seed dev_auditor ShiftAssignment (blocked outside DEBUG+devauth).',
+        )
 
     def handle(self, *args, **options):
         stats = run_seed_five_s()
@@ -22,6 +32,13 @@ class Command(BaseCommand):
             try:
                 assignments_count = import_assignments_csv(csv_path)
             except (FileNotFoundError, ValueError) as exc:
+                raise CommandError(str(exc)) from exc
+
+        if options.get('with_dev_auditor'):
+            try:
+                if seed_dev_auditor_assignment():
+                    assignments_count += 1
+            except PermissionError as exc:
                 raise CommandError(str(exc)) from exc
 
         self.stdout.write(

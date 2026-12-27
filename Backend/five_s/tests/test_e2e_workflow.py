@@ -30,6 +30,9 @@ class StandaloneEndToEndWorkflowTests(APITestCase):
         ShiftAssignment.objects.create(
             zone=None, shift='ALL', role='coordinator', user_id=1, username='dev_coordinator', display_name='Dev 5S Coordinator'
         )
+        ShiftAssignment.objects.create(
+            zone=None, shift='ALL', role='auditor', user_id=3, username='dev_auditor', display_name='Dev Quality Auditor'
+        )
         self.fake_storage = FakeStorageBackend()
         self.ist = ZoneInfo('Asia/Kolkata')
 
@@ -67,22 +70,23 @@ class StandaloneEndToEndWorkflowTests(APITestCase):
         mgr_token = self._login('dev_mgr_mf1')
         ph_token = self._login('dev_plant_head')
 
-        # 1. Coordinator creates a Daily planned schedule for dev_auditor
+        # 1. Coordinator creates a Daily planned schedule for dev_auditor (seeded by seed_five_s)
+        fixed_t = datetime(2026, 12, 25, 7, 45, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
         self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {coord_token}')
-        sched_res = self.client.post(
-            '/api/v1/five-s/schedules/',
-            {
-                'sub_line': 'MF1-L1',
-                'auditor_username': 'dev_auditor',
-                'auditor_display_name': 'Dev Quality Auditor',
-                'frequency': 'Daily',
-                'shift': 'A',
-                'due_time': '08:00',
-                'start_date': '2026-12-25',
-                'active': True,
-            },
-            format='json',
-        )
+        with patch('five_s.services.schedules.timezone.now', return_value=fixed_t):
+            sched_res = self.client.post(
+                '/api/v1/five-s/schedules/',
+                {
+                    'sub_line': 'MF1-L1',
+                    'auditor_username': 'dev_auditor',
+                    'frequency': 'Daily',
+                    'shift': 'A',
+                    'due_time': '08:00',
+                    'start_date': '2026-12-25',
+                    'active': True,
+                },
+                format='json',
+            )
         self.assertEqual(sched_res.status_code, 201, sched_res.content)
 
         # Pick first generated occurrence
@@ -105,7 +109,6 @@ class StandaloneEndToEndWorkflowTests(APITestCase):
             for idx, q in enumerate(checklist)
         ]
 
-        fixed_t = datetime(2026, 12, 25, 7, 45, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
         with patch('five_s.services.audits.timezone.now', return_value=fixed_t):
             audit_res = self.client.post(
                 '/api/v1/five-s/audits/',

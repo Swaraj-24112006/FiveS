@@ -228,6 +228,9 @@ class CapaTicket(models.Model):
     escalated_by_display_name = models.CharField(max_length=150, blank=True, default='')
     escalation_reason = models.TextField(blank=True, default='')
 
+    tl_submitted_at = models.DateTimeField(null=True, blank=True)
+    escalated_unverified_by_supervisor = models.BooleanField(default=False)
+
     rework_count = models.PositiveSmallIntegerField(default=0)
     client_request_id = models.CharField(max_length=128, null=True, blank=True)
 

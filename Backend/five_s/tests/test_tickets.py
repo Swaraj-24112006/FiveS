@@ -300,19 +300,19 @@ class TicketWorkflowAndTatTests(APITestCase):
         ticket.rework_count = 3
         self.assertEqual(compute_ticket_tat(ticket)['tat_mark'], 0)
 
-    def test_coordinator_single_shift_scope_still_sees_and_handles_escalated_ticket(self):
+    def test_coordinator_sees_and_handles_tickets_regardless_of_token_factory_and_shift(self):
         tid = self._create_ticket()  # Shift A, MF1, OPEN_PENDING_CLOSURE
         ticket = CapaTicket.objects.get(pk=tid)
-        coord_b = make_jwt(user_id=41, username='coord_b', role='coordinator', mfs=['MF1'], shifts=['B'])
+        coord_b = make_jwt(user_id=41, username='coord_b', role='coordinator', mfs=['MF2'], shifts=['B'])
 
-        # Non-escalated Shift A ticket stays hidden/forbidden for Shift B Coordinator
+        # Coordinator token is normalized to ALL factories and ALL shifts
         self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {coord_b}')
-        self.assertEqual(self.client.get('/api/v1/five-s/tickets/').json()['results'], [])
-        self.assertEqual(self.client.get(f'/api/v1/five-s/tickets/{tid}/').status_code, 403)
+        self.assertEqual(len(self.client.get('/api/v1/five-s/tickets/').json()['results']), 1)
+        self.assertEqual(self.client.get(f'/api/v1/five-s/tickets/{tid}/').status_code, 200)
         with patch('five_s.views.photos.get_storage_backend', return_value=self.fake_storage):
-            self.assertEqual(self.client.get(f'/api/v1/five-s/photos/{ticket.before_photo_id}/').status_code, 403)
+            self.assertEqual(self.client.get(f'/api/v1/five-s/photos/{ticket.before_photo_id}/').status_code, 200)
 
-        # Escalate Shift A ticket -> now factory-scoped Coordinator sees it and its photos across shifts
+        # Escalate Shift A ticket -> Coordinator sees it in my-actions and can verify after Manager closure
         self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.sup_a_token}')
         self.assertEqual(
             self.client.post(
@@ -325,6 +325,120 @@ class TicketWorkflowAndTatTests(APITestCase):
 
         self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {coord_b}')
         self.assertEqual(len(self.client.get('/api/v1/five-s/tickets/my-actions/').json()), 1)
-        self.assertEqual(self.client.get(f'/api/v1/five-s/tickets/{tid}/').status_code, 200)
-        with patch('five_s.views.photos.get_storage_backend', return_value=self.fake_storage):
-            self.assertEqual(self.client.get(f'/api/v1/five-s/photos/{ticket.before_photo_id}/').status_code, 200)
+
+    def test_tickets_pagination_returns_all_120_tickets_across_pages(self):
+        before_id = self._upload_photo(self.aud_token, 'before')
+        from five_s.models.master import SubLine
+        from five_s.models.photo import Photo
+
+        sub_line = SubLine.objects.get(code='MF1-L1')
+        photo = Photo.objects.get(pk=before_id)
+        now_t = datetime(2026, 12, 25, 8, 0, tzinfo=dt_timezone.utc)
+        CapaTicket.objects.bulk_create([
+            CapaTicket(
+                code=f'CAPA-BULK-{i:03d}',
+                date=now_t.date(),
+                zone=self.mf1,
+                sub_line=sub_line,
+                audit_type='RANDOM',
+                shift='A',
+                source='RANDOM_SPOT',
+                category='SHINE',
+                category_label='3. Shine (Seiso)',
+                score_given=None,
+                description=f'Bulk ticket {i}',
+                initiator_user_id=50,
+                initiator_username='aud_1',
+                initiator_display_name='aud_1',
+                assigned_owner_user_id=10,
+                assigned_owner_username='tl_mf1_a',
+                assigned_owner_display_name='TL A',
+                verifier_user_id=20,
+                verifier_username='sup_a',
+                verifier_display_name='Sup A',
+                mf_manager_user_id=30,
+                mf_manager_username='mgr_mf1',
+                mf_manager_display_name='Mgr MF1',
+                coordinator_user_id=40,
+                coordinator_username='coord_5s',
+                coordinator_display_name='Coord 5S',
+                target_tat_hours=4,
+                target_closure_at=now_t + timedelta(hours=4),
+                created_at=now_t + timedelta(seconds=i),
+                before_photo=photo,
+                status='OPEN_PENDING_CLOSURE',
+            )
+            for i in range(120)
+        ])
+
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.tl_token}')
+        p1 = self.client.get('/api/v1/five-s/tickets/').json()
+        self.assertEqual(p1['count'], 120)
+        self.assertEqual(len(p1['results']), 50)
+        self.assertIn('page=2', p1['next'])
+
+        p2 = self.client.get('/api/v1/five-s/tickets/?page=2').json()
+        self.assertEqual(len(p2['results']), 50)
+        self.assertIn('page=3', p2['next'])
+
+        p3 = self.client.get('/api/v1/five-s/tickets/?page=3').json()
+        self.assertEqual(len(p3['results']), 20)
+        self.assertIsNone(p3['next'])
+
+        total_collected = p1['results'] + p2['results'] + p3['results']
+        self.assertEqual(len({row['code'] for row in total_collected}), 120)
+        self.assertEqual(len(self.client.get('/api/v1/five-s/tickets/my-actions/').json()), 120)
+
+    def test_legacy_rows_with_empty_tl_submitted_at_score_accurately_across_statuses(self):
+        t0 = datetime(2026, 12, 20, 6, 0, tzinfo=dt_timezone.utc)
+        target = t0 + timedelta(hours=4)
+
+        # Pre-0007 PENDING_VERIFICATION row (1h -> EXPRESS 100)
+        pv = CapaTicket(
+            created_at=t0,
+            target_closure_at=target,
+            target_tat_hours=4,
+            status='PENDING_VERIFICATION',
+            after_submitted_at=t0 + timedelta(hours=1),
+            tl_submitted_at=None,
+            escalated_unverified_by_supervisor=False,
+        )
+        self.assertEqual(compute_ticket_tat(pv)['tat_mark'], 100)
+
+        # Pre-0007 VERIFIED_CLOSED normal row (3h -> ON_TIME 90)
+        vc = CapaTicket(
+            created_at=t0,
+            target_closure_at=target,
+            target_tat_hours=4,
+            status='VERIFIED_CLOSED',
+            after_submitted_at=t0 + timedelta(hours=3),
+            tl_submitted_at=None,
+            escalated_unverified_by_supervisor=False,
+        )
+        self.assertEqual(compute_ticket_tat(vc)['tat_mark'], 90)
+
+        # Pre-0007 ESCALATED_TO_MANAGER open escalation (base 45 - 10 = 35)
+        esc_open = CapaTicket(
+            created_at=t0,
+            target_closure_at=target,
+            target_tat_hours=4,
+            status='ESCALATED_TO_MANAGER',
+            escalated_at=t0 + timedelta(hours=5),
+            after_submitted_at=None,
+            tl_submitted_at=None,
+            escalated_unverified_by_supervisor=False,
+        )
+        self.assertEqual(compute_ticket_tat(esc_open, now=t0 + timedelta(hours=5))['tat_mark'], 35)
+
+        # Pre-0007 VERIFIED_CLOSED post-escalation (3h -> 90 - 10 = 80)
+        esc_closed = CapaTicket(
+            created_at=t0,
+            target_closure_at=target,
+            target_tat_hours=4,
+            status='VERIFIED_CLOSED',
+            escalated_at=t0 + timedelta(hours=2),
+            after_submitted_at=t0 + timedelta(hours=3),
+            tl_submitted_at=None,
+            escalated_unverified_by_supervisor=False,
+        )
+        self.assertEqual(compute_ticket_tat(esc_closed)['tat_mark'], 80)

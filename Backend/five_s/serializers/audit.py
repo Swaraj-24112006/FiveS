@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from five_s.models.audit import Audit, AuditItem, CapaEvent, CapaTicket
+from five_s.services.visibility import can_view_audit, visible_tickets
 from five_s.services.workflow import compute_ticket_tat
 
 
@@ -44,7 +45,8 @@ class CapaEventSerializer(serializers.ModelSerializer):
 class CapaTicketSerializer(serializers.ModelSerializer):
     zone = serializers.CharField(source='zone.code', read_only=True)
     sub_line = serializers.CharField(source='sub_line.code', read_only=True)
-    audit_code = serializers.CharField(source='audit.code', read_only=True, allow_null=True)
+    audit_id = serializers.SerializerMethodField()
+    audit_code = serializers.SerializerMethodField()
     before_photo_id = serializers.UUIDField(source='before_photo.id', read_only=True)
     after_photo_id = serializers.UUIDField(source='after_photo.id', read_only=True, allow_null=True)
     tat = serializers.SerializerMethodField()
@@ -103,6 +105,26 @@ class CapaTicketSerializer(serializers.ModelSerializer):
             'tat',
         ]
 
+    def _is_audit_visible(self, obj: CapaTicket) -> bool:
+        if not obj.audit_id:
+            return False
+        annotated = getattr(obj, 'can_view_audit', None)
+        if annotated is not None:
+            return bool(annotated)
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user is None:
+            return False
+        return can_view_audit(user, obj.audit_id)
+
+    def get_audit_id(self, obj: CapaTicket) -> int | None:
+        return obj.audit_id if self._is_audit_visible(obj) else None
+
+    def get_audit_code(self, obj: CapaTicket) -> str | None:
+        if not obj.audit or not self._is_audit_visible(obj):
+            return None
+        return obj.audit.code
+
     def get_tat(self, obj: CapaTicket) -> dict:
         return compute_ticket_tat(obj)
 
@@ -122,7 +144,24 @@ class AuditSerializer(serializers.ModelSerializer):
         source='critical_gate_photo.id', read_only=True, allow_null=True
     )
     items = AuditItemSerializer(many=True, read_only=True)
-    tickets = CapaTicketSerializer(many=True, read_only=True)
+    tickets = serializers.SerializerMethodField()
+
+    def get_tickets(self, obj: Audit):
+        prefetched = getattr(obj, 'visible_tickets_list', None)
+        if prefetched is not None:
+            qs = prefetched
+        else:
+            qs = (
+                obj.tickets.select_related('zone', 'sub_line', 'audit', 'before_photo', 'after_photo')
+                .order_by('id')
+            )
+            request = self.context.get('request')
+            user = getattr(request, 'user', None)
+            if user is not None:
+                qs = visible_tickets(user, qs)
+            else:
+                qs = qs.none()
+        return CapaTicketSerializer(qs, many=True, context=self.context).data
 
     class Meta:
         model = Audit

@@ -53,6 +53,18 @@ class IsCoordinator(BasePermission):
         return _is_stateless_user(user) and getattr(user, 'five_s_role', '') == ROLE_COORDINATOR
 
 
+class IsManagementFiveS(BasePermission):
+    message = 'Coordinator, Plant Head, or Minifactory Manager role is required.'
+
+    def has_permission(self, request, view) -> bool:
+        user = request.user
+        return _is_stateless_user(user) and getattr(user, 'five_s_role', '') in {
+            ROLE_COORDINATOR,
+            ROLE_PLANT_HEAD,
+            ROLE_MF_MANAGER,
+        }
+
+
 class IsPlantHead(BasePermission):
     message = 'Plant Head role is required.'
 

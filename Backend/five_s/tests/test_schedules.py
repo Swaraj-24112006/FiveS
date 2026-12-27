@@ -4,11 +4,13 @@ from zoneinfo import ZoneInfo
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
+from django.test import override_settings
 from rest_framework.test import APITestCase
 
 from five_s.models.audit import CapaEvent, CapaTicket
 from five_s.models.master import ChecklistQuestion, ShiftAssignment, SubLine, Zone
 from five_s.models.schedule import AuditSchedule, ScheduleOccurrence
+from five_s.services.workflow import compute_ticket_tat
 from five_s.tests.test_auth_rbac import make_jwt
 from five_s.tests.test_photos import FakeStorageBackend, make_image_bytes
 
@@ -17,19 +19,25 @@ class ScheduleAndEscalationJobTests(APITestCase):
     def setUp(self):
         call_command('seed_five_s')
         self.mf1 = Zone.objects.get(code='MF1')
+        self.mf2 = Zone.objects.get(code='MF2')
         self.l1 = SubLine.objects.get(code='MF1-L1')
         self.l2 = SubLine.objects.get(code='MF1-L2')
+        self.act1 = SubLine.objects.get(code='ACT-1')
 
         ShiftAssignment.objects.create(zone=self.mf1, shift='A', role='team_leader', user_id=10, username='tl_mf1_a', display_name='TL A')
         ShiftAssignment.objects.create(zone=None, shift='A', role='shift_supervisor', user_id=20, username='sup_a', display_name='Sup A')
+        ShiftAssignment.objects.create(zone=None, shift='C', role='shift_supervisor', user_id=22, username='sup_c', display_name='Sup C')
+        ShiftAssignment.objects.create(zone=self.mf1, shift='C', role='team_leader', user_id=15, username='tl_mf1_c', display_name='TL C')
         ShiftAssignment.objects.create(zone=self.mf1, shift='ALL', role='mf_manager', user_id=30, username='mgr_mf1', display_name='Mgr MF1')
         ShiftAssignment.objects.create(zone=None, shift='ALL', role='coordinator', user_id=40, username='coord_5s', display_name='Coord 5S')
+        ShiftAssignment.objects.create(zone=None, shift='ALL', role='auditor', user_id=50, username='aud_1', display_name='Auditor 1')
 
         self.ist = ZoneInfo('Asia/Kolkata')
         self.fake_storage = FakeStorageBackend()
         self.coord_token = make_jwt(user_id=40, username='coord_5s', role='coordinator', mfs=['ALL'], shifts=['ALL'])
         self.aud1_token = make_jwt(user_id=50, username='aud_1', role='auditor', mfs=['ALL'], shifts=['ALL'])
         self.aud2_token = make_jwt(user_id=51, username='aud_2', role='auditor', mfs=['ALL'], shifts=['ALL'])
+        self.tl_token = make_jwt(user_id=10, username='tl_mf1_a', role='team_leader', mfs=['MF1'], shifts=['A'])
 
     def _upload_overview(self, token: str, shift: str = 'A') -> str:
         self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
@@ -307,3 +315,413 @@ class ScheduleAndEscalationJobTests(APITestCase):
         call_command('run_five_s_jobs', now=run_at.isoformat())
         self.assertEqual(ScheduleOccurrence.objects.filter(schedule__code='PLN-JOB').count(), 14)
         self.assertEqual(CapaEvent.objects.filter(ticket_id=tid, action='SYSTEM_ESCALATE').count(), 1)
+
+    def test_future_planned_audit_rejected_while_today_overdue_and_shift_c_midnight_work(self):
+        sched_a = AuditSchedule.objects.create(
+            code='PLN-B1A',
+            zone=self.mf1,
+            sub_line=self.l1,
+            auditor_user_id=50,
+            auditor_username='aud_1',
+            auditor_display_name='Auditor 1',
+            frequency='Daily',
+            shift='A',
+            due_time=time(9, 0),
+            start_date=date(2026, 12, 24),
+            active=True,
+        )
+        sched_c = AuditSchedule.objects.create(
+            code='PLN-B1C',
+            zone=self.mf1,
+            sub_line=self.l2,
+            auditor_user_id=50,
+            auditor_username='aud_1',
+            auditor_display_name='Auditor 1',
+            frequency='Daily',
+            shift='C',
+            due_time=time(23, 0),
+            start_date=date(2026, 12, 25),
+            active=True,
+        )
+        now_dec25 = datetime(2026, 12, 25, 8, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        call_command('generate_occurrences', now=datetime(2026, 12, 24, 6, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC')).isoformat())
+
+        occ_overdue = ScheduleOccurrence.objects.get(schedule=sched_a, due_date=date(2026, 12, 24))
+        occ_today = ScheduleOccurrence.objects.get(schedule=sched_a, due_date=date(2026, 12, 25))
+        occ_future = ScheduleOccurrence.objects.get(schedule=sched_a, due_date=date(2026, 12, 26))
+        occ_c_dec25 = ScheduleOccurrence.objects.get(schedule=sched_c, due_date=date(2026, 12, 25))
+        occ_c_dec26 = ScheduleOccurrence.objects.get(schedule=sched_c, due_date=date(2026, 12, 26))
+
+        questions = list(ChecklistQuestion.objects.filter(zone__isnull=True, active=True))
+        items = [{'question_id': q.id, 'score': 5} for q in questions]
+
+        # Future due_date (Dec 26 submitted on Dec 25) -> 400 validation error on schedule_occurrence_id
+        ov_fut = self._upload_overview(self.aud1_token, 'A')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud1_token}')
+        with patch('five_s.services.audits.timezone.now', return_value=now_dec25):
+            res_fut = self.client.post(
+                '/api/v1/five-s/audits/',
+                {
+                    'zone': 'MF1',
+                    'sub_line': 'MF1-L1',
+                    'audit_type': 'PLANNED',
+                    'shift': 'A',
+                    'timing': 'Shift-Start',
+                    'schedule_occurrence_id': occ_future.id,
+                    'overview_photo_id': ov_fut,
+                    'critical_gate_passed': True,
+                    'items': items,
+                    'client_request_id': 'b1-future',
+                },
+                format='json',
+            )
+        self.assertEqual(res_fut.status_code, 400, res_fut.content)
+        self.assertIn('schedule_occurrence_id', res_fut.json())
+
+        # Today and Overdue succeed on Dec 25
+        ov_today = self._upload_overview(self.aud1_token, 'A')
+        ov_over = self._upload_overview(self.aud1_token, 'A')
+        with patch('five_s.services.audits.timezone.now', return_value=now_dec25):
+            self.assertEqual(
+                self.client.post(
+                    '/api/v1/five-s/audits/',
+                    {
+                        'zone': 'MF1', 'sub_line': 'MF1-L1', 'audit_type': 'PLANNED', 'shift': 'A',
+                        'timing': 'Shift-Start', 'schedule_occurrence_id': occ_today.id,
+                        'overview_photo_id': ov_today, 'critical_gate_passed': True,
+                        'items': items, 'client_request_id': 'b1-today',
+                    },
+                    format='json',
+                ).status_code,
+                201,
+            )
+            self.assertEqual(
+                self.client.post(
+                    '/api/v1/five-s/audits/',
+                    {
+                        'zone': 'MF1', 'sub_line': 'MF1-L1', 'audit_type': 'PLANNED', 'shift': 'A',
+                        'timing': 'Shift-Start', 'schedule_occurrence_id': occ_overdue.id,
+                        'overview_photo_id': ov_over, 'critical_gate_passed': True,
+                        'items': items, 'client_request_id': 'b1-overdue',
+                    },
+                    format='json',
+                ).status_code,
+                201,
+            )
+
+        # Shift C at 01:15 IST on Dec 26 counts as Dec 25: Dec 26 rejected as future, Dec 25 allowed
+        after_midnight = datetime(2026, 12, 26, 1, 15, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        ov_c_fut = self._upload_overview(self.aud1_token, 'C')
+        with patch('five_s.services.audits.timezone.now', return_value=after_midnight):
+            res_c_fut = self.client.post(
+                '/api/v1/five-s/audits/',
+                {
+                    'zone': 'MF1', 'sub_line': 'MF1-L2', 'audit_type': 'PLANNED', 'shift': 'C',
+                    'timing': 'Shift-Start', 'schedule_occurrence_id': occ_c_dec26.id,
+                    'overview_photo_id': ov_c_fut, 'critical_gate_passed': True,
+                    'items': items, 'client_request_id': 'b1-c-future',
+                },
+                format='json',
+            )
+        self.assertEqual(res_c_fut.status_code, 400)
+        self.assertIn('schedule_occurrence_id', res_c_fut.json())
+
+        ov_c_ok = self._upload_overview(self.aud1_token, 'C')
+        with patch('five_s.services.audits.timezone.now', return_value=after_midnight):
+            res_c_ok = self.client.post(
+                '/api/v1/five-s/audits/',
+                {
+                    'zone': 'MF1', 'sub_line': 'MF1-L2', 'audit_type': 'PLANNED', 'shift': 'C',
+                    'timing': 'Shift-Start', 'schedule_occurrence_id': occ_c_dec25.id,
+                    'overview_photo_id': ov_c_ok, 'critical_gate_passed': True,
+                    'items': items, 'client_request_id': 'b1-c-ok',
+                },
+                format='json',
+            )
+        self.assertEqual(res_c_ok.status_code, 201, res_c_ok.content)
+
+    def test_pending_verification_auto_escalates_after_grace_without_penalizing_tl(self):
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud1_token}')
+        with patch('five_s.services.photos.get_storage_backend', return_value=self.fake_storage):
+            b_res = self.client.post(
+                '/api/v1/five-s/photos/',
+                {'file': SimpleUploadedFile('b.jpg', make_image_bytes('JPEG'), content_type='image/jpeg'), 'kind': 'before', 'zone': 'MF1', 'shift': 'A'},
+                format='multipart',
+            )
+        t_created = datetime(2026, 12, 25, 10, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        with patch('five_s.services.audits.timezone.now', return_value=t_created):
+            t_res = self.client.post(
+                '/api/v1/five-s/tickets/quick/',
+                {
+                    'zone': 'MF1', 'sub_line': 'MF1-L1', 'shift': 'A', 'category': 'SHINE',
+                    'before_photo_id': b_res.json()['id'], 'description': 'Tray needs cleaning', 'target_tat_hours': 4,
+                },
+                format='json',
+            )
+        tid = t_res.json()['id']
+
+        # TL submits after photo at 13:00 IST (3h / 4h -> 0.75 -> ON_TIME = 90 tat_mark)
+        t_tl = datetime(2026, 12, 25, 13, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.tl_token}')
+        with patch('five_s.services.photos.get_storage_backend', return_value=self.fake_storage):
+            a_res = self.client.post(
+                '/api/v1/five-s/photos/',
+                {'file': SimpleUploadedFile('a1.jpg', make_image_bytes('JPEG'), content_type='image/jpeg'), 'kind': 'after', 'zone': 'MF1', 'shift': 'A'},
+                format='multipart',
+            )
+        with patch('five_s.services.workflow.timezone.now', return_value=t_tl):
+            sub_res = self.client.post(
+                f'/api/v1/five-s/tickets/{tid}/submit-closure/',
+                {'after_photo_id': a_res.json()['id'], 'closure_notes': 'Cleaned tray completely'},
+                format='json',
+            )
+        self.assertEqual(sub_res.status_code, 200)
+        self.assertEqual(sub_res.json()['tat']['tat_mark'], 90)
+
+        # At 14:45 IST (Shift A ended 14:30, inside 2h grace period until 15:00) -> does NOT escalate
+        with override_settings(FIVE_S_VERIFY_GRACE_HOURS=2):
+            call_command('escalate_overdue', now=datetime(2026, 12, 25, 14, 45, tzinfo=self.ist).astimezone(ZoneInfo('UTC')).isoformat())
+            self.assertEqual(CapaTicket.objects.get(pk=tid).status, 'PENDING_VERIFICATION')
+
+            # At 15:05 IST (BOTH shift end AND 2h grace elapsed) -> escalates as system
+            t_esc = datetime(2026, 12, 25, 15, 5, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+            call_command('escalate_overdue', now=t_esc.isoformat())
+
+        ticket = CapaTicket.objects.get(pk=tid)
+        self.assertEqual(ticket.status, 'ESCALATED_TO_MANAGER')
+        self.assertEqual(ticket.escalated_by_username, 'system')
+        self.assertIn('Supervisor', ticket.escalation_reason)
+        self.assertIsNone(ticket.after_photo)
+
+        # TL TAT mark MUST remain 90 (scored on 13:00 submission, no escalation penalty), yet Manager must still upload fresh photo
+        tat = compute_ticket_tat(ticket, now=t_esc + timedelta(hours=3))
+        self.assertEqual(tat['tat_mark'], 90)
+        self.assertFalse(tat['awaiting_coordinator_signoff'])
+
+        # Manager uploads fresh after photo at 17:00 -> Coordinator approves -> TL TAT still 90!
+        mgr_token = make_jwt(user_id=30, username='mgr_mf1', role='mf_manager', mfs=['MF1'], shifts=['A'])
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {mgr_token}')
+        with patch('five_s.services.photos.get_storage_backend', return_value=self.fake_storage):
+            m_res = self.client.post(
+                '/api/v1/five-s/photos/',
+                {'file': SimpleUploadedFile('a2.jpg', make_image_bytes('JPEG'), content_type='image/jpeg'), 'kind': 'after', 'zone': 'MF1', 'shift': 'A'},
+                format='multipart',
+            )
+        t_mgr = datetime(2026, 12, 25, 17, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        with patch('five_s.services.workflow.timezone.now', return_value=t_mgr):
+            self.assertEqual(
+                self.client.post(
+                    f'/api/v1/five-s/tickets/{tid}/submit-closure/',
+                    {'after_photo_id': m_res.json()['id'], 'closure_notes': 'Verified clean and took fresh photo'},
+                    format='json',
+                ).status_code,
+                200,
+            )
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.coord_token}')
+        c_res = self.client.post(f'/api/v1/five-s/tickets/{tid}/approve/', {'note': 'Signed off'}, format='json')
+        self.assertEqual(c_res.status_code, 200)
+        self.assertEqual(c_res.json()['tat']['tat_mark'], 90)
+
+    def test_schedule_create_and_patch_validate_active_auditor_assignment(self):
+        ShiftAssignment.objects.create(zone=self.mf2, shift='ALL', role='auditor', user_id=55, username='aud_mf2', display_name='MF2 Only Auditor')
+        ShiftAssignment.objects.create(zone=self.mf1, shift='A', role='auditor', user_id=56, username='aud_sh_a', display_name='Shift A Only Auditor')
+
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.coord_token}')
+
+        # Unknown user / wrong factory / missing shift / Shift-Wise missing B&C rejected on CREATE
+        for bad_user, sub_line, freq, shift in (
+            ('nobody', 'MF1-L1', 'Daily', 'A'),
+            ('aud_mf2', 'MF1-L1', 'Daily', 'A'),
+            ('aud_sh_a', 'MF1-L1', 'Daily', 'B'),
+            ('aud_sh_a', 'MF1-L1', 'Shift-Wise', 'ALL'),
+        ):
+            res = self.client.post(
+                '/api/v1/five-s/schedules/',
+                {
+                    'sub_line': sub_line,
+                    'auditor_username': bad_user,
+                    'auditor_display_name': 'Spoofed Display Name',
+                    'frequency': freq,
+                    'shift': shift,
+                    'due_time': '08:00',
+                    'start_date': '2026-12-26',
+                },
+                format='json',
+            )
+            self.assertEqual(res.status_code, 400, f'Expected 400 for {bad_user}/{freq}/{shift}, got {res.content}')
+
+        # Valid create populates auditor_user_id and auditor_display_name from ShiftAssignment (ignores spoofed values)
+        create_res = self.client.post(
+            '/api/v1/five-s/schedules/',
+            {
+                'sub_line': 'MF1-L1',
+                'auditor_username': 'aud_sh_a',
+                'auditor_user_id': 9999,
+                'auditor_display_name': 'Spoofed Name',
+                'frequency': 'Daily',
+                'shift': 'A',
+                'due_time': '08:00',
+                'start_date': '2026-12-26',
+            },
+            format='json',
+        )
+        self.assertEqual(create_res.status_code, 201, create_res.content)
+        sched_id = create_res.json()['id']
+        self.assertEqual(create_res.json()['auditor_user_id'], 56)
+        self.assertEqual(create_res.json()['auditor_display_name'], 'Shift A Only Auditor')
+
+        # PATCH with unknown user, wrong factory (MF2), missing shift (B), or Shift-Wise rejected
+        for patch_payload in (
+            {'auditor_username': 'nobody'},
+            {'sub_line': 'ACT-1'},
+            {'shift': 'B'},
+            {'frequency': 'Shift-Wise'},
+        ):
+            p_res = self.client.patch(f'/api/v1/five-s/schedules/{sched_id}/', patch_payload, format='json')
+            self.assertEqual(p_res.status_code, 400, f'Expected 400 for patch {patch_payload}, got {p_res.content}')
+
+        # PATCH to valid Shift-Wise auditor succeeds and updates display_name from assignment
+        ok_patch = self.client.patch(
+            f'/api/v1/five-s/schedules/{sched_id}/',
+            {'auditor_username': 'aud_1', 'frequency': 'Shift-Wise'},
+            format='json',
+        )
+        self.assertEqual(ok_patch.status_code, 200, ok_patch.content)
+        self.assertEqual(ok_patch.json()['auditor_user_id'], 50)
+        self.assertEqual(ok_patch.json()['auditor_display_name'], 'Auditor 1')
+        self.assertEqual(ok_patch.json()['shift'], 'ALL')
+
+    def test_legacy_bad_schedule_can_be_deactivated_and_reassigned_while_invalid_edits_stay_blocked(self):
+        bad_sched = AuditSchedule.objects.create(
+            code='PLN-BAD1',
+            zone=self.mf1,
+            sub_line=self.l1,
+            auditor_user_id=999,
+            auditor_username='nobody',
+            auditor_display_name='Nonexistent Auditor',
+            frequency='Daily',
+            shift='ALL',
+            due_time=time(8, 0),
+            start_date=date(2026, 12, 20),
+            active=True,
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.coord_token}')
+
+        # Editing while keeping active & bad auditor still fails
+        bad_edit = self.client.patch(
+            f'/api/v1/five-s/schedules/{bad_sched.id}/',
+            {'due_time': '09:00', 'shift': 'A'},
+            format='json',
+        )
+        self.assertEqual(bad_edit.status_code, 400)
+
+        # Deactivating bad schedule succeeds even with legacy invalid auditor/shift
+        deact_res = self.client.patch(
+            f'/api/v1/five-s/schedules/{bad_sched.id}/',
+            {'active': False},
+            format='json',
+        )
+        self.assertEqual(deact_res.status_code, 200, deact_res.content)
+        self.assertFalse(deact_res.json()['active'])
+
+        # Full-body deactivation without changing away from existing bad auditor also succeeds
+        bad_sched.active = True
+        bad_sched.save(update_fields=['active'])
+        full_deact = self.client.patch(
+            f'/api/v1/five-s/schedules/{bad_sched.id}/',
+            {'auditor_username': 'nobody', 'due_time': '09:30', 'active': False},
+            format='json',
+        )
+        self.assertEqual(full_deact.status_code, 200, full_deact.content)
+        self.assertFalse(full_deact.json()['active'])
+
+        # Reassigning to valid active auditor and reactivating succeeds and syncs metadata
+        reassign_res = self.client.patch(
+            f'/api/v1/five-s/schedules/{bad_sched.id}/',
+            {'auditor_username': 'aud_1', 'shift': 'A', 'active': True},
+            format='json',
+        )
+        self.assertEqual(reassign_res.status_code, 200, reassign_res.content)
+        self.assertTrue(reassign_res.json()['active'])
+        self.assertEqual(reassign_res.json()['auditor_username'], 'aud_1')
+        self.assertEqual(reassign_res.json()['auditor_user_id'], 50)
+        self.assertEqual(reassign_res.json()['auditor_display_name'], 'Auditor 1')
+
+    def test_pre_migration_stale_pending_verification_ticket_auto_escalates_without_penalizing_tl(self):
+        from five_s.models.photo import Photo
+
+        photo = Photo.objects.create(
+            object_key='five-s/MF1/before/2026/12/pre-0007.jpg',
+            kind='before',
+            uploader_user_id=50,
+            uploader_username='aud_1',
+            zone=self.mf1,
+            shift='A',
+            content_type='image/jpeg',
+            size_bytes=123,
+        )
+        after_photo = Photo.objects.create(
+            object_key='five-s/MF1/after/2026/12/pre-0007-after.jpg',
+            kind='after',
+            uploader_user_id=10,
+            uploader_username='tl_mf1_a',
+            zone=self.mf1,
+            shift='A',
+            content_type='image/jpeg',
+            size_bytes=123,
+        )
+        created_dt = datetime(2026, 12, 20, 8, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        submitted_dt = datetime(2026, 12, 20, 9, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        stale_ticket = CapaTicket.objects.create(
+            code='CAPA-LEGACY-PV1',
+            date=date(2026, 12, 20),
+            zone=self.mf1,
+            sub_line=self.l1,
+            audit_type='RANDOM',
+            shift='A',
+            source='RANDOM_SPOT',
+            category='SHINE',
+            category_label='3. Shine (Seiso)',
+            description='Legacy pre-0007 unverified row',
+            initiator_user_id=50,
+            initiator_username='aud_1',
+            initiator_display_name='Auditor 1',
+            assigned_owner_user_id=10,
+            assigned_owner_username='tl_mf1_a',
+            assigned_owner_display_name='TL A',
+            verifier_user_id=20,
+            verifier_username='sup_a',
+            verifier_display_name='Sup A',
+            mf_manager_user_id=30,
+            mf_manager_username='mgr_mf1',
+            mf_manager_display_name='Mgr MF1',
+            coordinator_user_id=40,
+            coordinator_username='coord_5s',
+            coordinator_display_name='Coord 5S',
+            target_tat_hours=4,
+            target_closure_at=created_dt + timedelta(hours=4),
+            created_at=created_dt,
+            before_photo=photo,
+            status='PENDING_VERIFICATION',
+            after_photo=after_photo,
+            after_submitted_at=submitted_dt,
+            after_uploaded_by_user_id=10,
+            after_uploaded_by_username='tl_mf1_a',
+            after_uploaded_by_display_name='TL A',
+            tl_submitted_at=None,
+            escalated_unverified_by_supervisor=False,
+        )
+
+        # Pre-job TAT score with empty tl_submitted_at evaluates on after_submitted_at (1h / 4h -> EXPRESS 100)
+        self.assertEqual(compute_ticket_tat(stale_ticket, now=submitted_dt + timedelta(days=5))['tat_mark'], 100)
+
+        # First run after deployment auto-escalates stale row & backfills tl_submitted_at without TL penalty
+        run_now = datetime(2026, 12, 26, 10, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        call_command('run_five_s_jobs', now=run_now.isoformat())
+
+        stale_ticket.refresh_from_db()
+        self.assertEqual(stale_ticket.status, 'ESCALATED_TO_MANAGER')
+        self.assertEqual(stale_ticket.tl_submitted_at, submitted_dt)
+        self.assertTrue(stale_ticket.escalated_unverified_by_supervisor)
+        self.assertIsNone(stale_ticket.after_photo)
+        self.assertEqual(compute_ticket_tat(stale_ticket, now=run_now)['tat_mark'], 100)

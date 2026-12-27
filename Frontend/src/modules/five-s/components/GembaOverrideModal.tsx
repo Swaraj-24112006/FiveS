@@ -65,7 +65,9 @@ export const GembaOverrideModal: React.FC<GembaOverrideModalProps> = ({
   const uniqueAssignees = useMemo(() => {
     const byUser = new Map<string, { username: string; display_name: string; role: string }>();
     for (const row of zoneAssignments) {
-      if (!row.active) continue;
+      if (!row.active || row.role !== 'team_leader') continue;
+      if (row.zone !== zone.code) continue;
+      if (row.shift !== shift && row.shift !== 'ALL') continue;
       if (!byUser.has(row.username)) {
         byUser.set(row.username, {
           username: row.username,
@@ -75,7 +77,13 @@ export const GembaOverrideModal: React.FC<GembaOverrideModalProps> = ({
       }
     }
     return Array.from(byUser.values());
-  }, [zoneAssignments]);
+  }, [zoneAssignments, zone.code, shift]);
+
+  useEffect(() => {
+    if (assigneeUsername && !uniqueAssignees.some((a) => a.username === assigneeUsername)) {
+      setAssigneeUsername('');
+    }
+  }, [assigneeUsername, uniqueAssignees]);
 
   const canSubmit = Boolean(counterPhoto) && remarks.trim().length >= 5 && !submitting;
 

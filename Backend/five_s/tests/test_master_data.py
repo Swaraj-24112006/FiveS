@@ -1,7 +1,9 @@
 import tempfile
 from pathlib import Path
 
-from django.core.management import call_command
+from django.conf import settings
+from django.core.management import CommandError, call_command
+from django.test import override_settings
 from rest_framework.test import APITestCase
 
 from five_s.models.master import ChecklistQuestion, ShiftAssignment, SubLine, Zone
@@ -16,6 +18,7 @@ class MasterDataAndChecklistTests(APITestCase):
         self.assertEqual(SubLine.objects.count(), 28)
         self.assertEqual(ChecklistQuestion.objects.count(), 11)
         self.assertTrue(Zone.objects.filter(code='M/C').exists())
+        self.assertEqual(ShiftAssignment.objects.count(), 0)
 
         q1 = ChecklistQuestion.objects.get(code='Q1', zone__isnull=True)
         q1.text = 'Coordinator updated Q1 text'
@@ -118,3 +121,21 @@ class MasterDataAndChecklistTests(APITestCase):
 
         mf1_list = self.client.get('/api/v1/five-s/checklist/?zone=MF1').json()
         self.assertEqual(mf1_list[0]['text'], 'Updated global Q1')
+
+    def test_seed_dev_auditor_is_blocked_outside_debug_and_devauth(self):
+        with override_settings(DEBUG=False):
+            with self.assertRaises(CommandError):
+                call_command('seed_five_s', with_dev_auditor=True)
+        self.assertFalse(ShiftAssignment.objects.filter(username='dev_auditor').exists())
+
+        without_devauth = [app for app in settings.INSTALLED_APPS if app != 'devauth']
+        with override_settings(DEBUG=True, INSTALLED_APPS=without_devauth):
+            with self.assertRaises(CommandError):
+                call_command('seed_five_s', with_dev_auditor=True)
+        self.assertFalse(ShiftAssignment.objects.filter(username='dev_auditor').exists())
+
+        with override_settings(DEBUG=True):
+            call_command('seed_five_s', with_dev_auditor=True)
+        self.assertTrue(
+            ShiftAssignment.objects.filter(role='auditor', username='dev_auditor', active=True).exists()
+        )

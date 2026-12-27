@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from django.db.models import Q
 
 from five_s.constants import (
+    ROLE_AUDITOR,
     ROLE_COORDINATOR,
     ROLE_MF_MANAGER,
     ROLE_SHIFT_SUPERVISOR,
@@ -128,3 +129,50 @@ def resolve_people(zone: Zone, sub_line: SubLine | None, shift: str) -> Resolved
         mf_manager=mgr,
         coordinator=coord,
     )
+
+
+def resolve_auditor_for_schedule(
+    *,
+    username: str,
+    zone: Zone,
+    sub_line: SubLine | None,
+    shifts_needed: tuple[str, ...],
+) -> ShiftAssignment:
+    """Ensure `username` holds active auditor coverage for `zone` and every shift in `shifts_needed`."""
+    clean_username = str(username or '').strip()
+    if not clean_username:
+        raise PeopleResolutionError('Auditor username is required.')
+
+    base_qs = ShiftAssignment.objects.filter(
+        role=ROLE_AUDITOR,
+        active=True,
+        username=clean_username,
+    )
+    first_match: ShiftAssignment | None = None
+    for shift in shifts_needed:
+        clean_shift = str(shift or '').strip().upper()
+        candidate_scopes = []
+        if sub_line is not None:
+            candidate_scopes.append(Q(zone=zone, sub_line=sub_line, shift=clean_shift))
+            candidate_scopes.append(Q(zone=zone, sub_line=sub_line, shift=SCOPE_ALL))
+        candidate_scopes.extend([
+            Q(zone=zone, sub_line__isnull=True, shift=clean_shift),
+            Q(zone=zone, sub_line__isnull=True, shift=SCOPE_ALL),
+            Q(zone__isnull=True, sub_line__isnull=True, shift=clean_shift),
+            Q(zone__isnull=True, sub_line__isnull=True, shift=SCOPE_ALL),
+        ])
+        matched = None
+        for scope_filter in candidate_scopes:
+            matched = base_qs.filter(scope_filter).order_by('id').first()
+            if matched is not None:
+                break
+        if matched is None:
+            raise PeopleResolutionError(
+                f'User "{clean_username}" has no active auditor assignment covering zone {zone.code}, shift {clean_shift}.'
+            )
+        if first_match is None:
+            first_match = matched
+
+    if first_match is None:
+        raise PeopleResolutionError('At least one target shift is required.')
+    return first_match

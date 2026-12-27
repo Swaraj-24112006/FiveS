@@ -1,4 +1,5 @@
 import { apiBlob, apiJson } from './client';
+import { fetchAllPages, type PagedResponse } from './pagination';
 import type {
   AuditRecordItem,
   CapaTicketItem,
@@ -16,11 +17,6 @@ import type {
   ZoneCode,
   ZoneItem,
 } from '../types';
-
-interface PagedResponse<T> {
-  count: number;
-  results: T[];
-}
 
 export const fiveSApi = {
   getZones: () => apiJson<ZoneItem[]>('/zones/'),
@@ -77,19 +73,23 @@ export const fiveSApi = {
       `/leaderboard/?month=${encodeURIComponent(month)}&zone=${encodeURIComponent(zone)}&shift=${encodeURIComponent(shift)}`
     ),
   getAudits: async (date?: string, shift?: ShiftCode | 'ALL') => {
-    const q = new URLSearchParams();
-    if (date) q.set('date', date);
-    if (shift && shift !== 'ALL') q.set('shift', shift);
-    const res = await apiJson<PagedResponse<AuditRecordItem>>(`/audits/?${q.toString()}`);
-    return res.results;
+    const params: Record<string, string> = {};
+    if (date) params.date = date;
+    if (shift && shift !== 'ALL') params.shift = shift;
+    return fetchAllPages<AuditRecordItem>(
+      (path) => apiJson<PagedResponse<AuditRecordItem>>(path),
+      '/audits/',
+      params
+    );
   },
   submitAudit: (payload: Record<string, unknown>) =>
     apiJson<AuditRecordItem>('/audits/', { method: 'POST', body: JSON.stringify(payload) }),
-  getTickets: async (params?: Record<string, string>) => {
-    const q = new URLSearchParams(params || {});
-    const res = await apiJson<PagedResponse<CapaTicketItem>>(`/tickets/?${q.toString()}`);
-    return res.results;
-  },
+  getTickets: async (params?: Record<string, string>) =>
+    fetchAllPages<CapaTicketItem>(
+      (path) => apiJson<PagedResponse<CapaTicketItem>>(path),
+      '/tickets/',
+      params
+    ),
   getMyActionTickets: () => apiJson<CapaTicketItem[]>('/tickets/my-actions/'),
   getTicketDetail: (id: number) => apiJson<CapaTicketItem>(`/tickets/${id}/`),
   createQuickTicket: (payload: Record<string, unknown>) =>

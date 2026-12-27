@@ -5,9 +5,10 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from five_s.constants import SCOPE_ALL, normalize_factory_code
+from five_s.constants import SCOPE_ALL, SHIFT_CODES, normalize_factory_code
 from five_s.models.master import SubLine
 from five_s.models.schedule import (
+    FREQ_SHIFT_WISE,
     OCC_COMPLETED,
     OCC_DUE_TODAY,
     OCC_OVERDUE,
@@ -15,6 +16,7 @@ from five_s.models.schedule import (
     ScheduleOccurrence,
 )
 from five_s.permissions import HasAnyFiveSRole, IsCoordinatorOrReadOnlyFiveS, require_scope
+from five_s.services.people import PeopleResolutionError, resolve_auditor_for_schedule
 from five_s.services.schedules import generate_occurrences
 from five_s.services.time_utils import to_local_dt
 
@@ -43,7 +45,58 @@ class AuditScheduleSerializer(serializers.ModelSerializer):
             'completed_count_this_month',
             'planned_count_this_month',
         ]
-        read_only_fields = ['code', 'zone']
+        read_only_fields = ['code', 'zone', 'auditor_user_id', 'auditor_display_name']
+
+    def validate(self, attrs):
+        sub_line = attrs.get('sub_line', getattr(self.instance, 'sub_line', None))
+        frequency = attrs.get('frequency', getattr(self.instance, 'frequency', None))
+        shift = attrs.get('shift', getattr(self.instance, 'shift', None))
+        auditor_username = str(
+            attrs.get('auditor_username', getattr(self.instance, 'auditor_username', '')) or ''
+        ).strip()
+        active = attrs.get('active', getattr(self.instance, 'active', True))
+
+        if sub_line is None:
+            raise serializers.ValidationError({'sub_line': 'Sub-line is required.'})
+
+        is_deactivating_existing = (
+            self.instance is not None
+            and active is False
+            and (
+                'auditor_username' not in attrs
+                or auditor_username == self.instance.auditor_username
+            )
+        )
+        if is_deactivating_existing:
+            return attrs
+
+        if frequency == FREQ_SHIFT_WISE:
+            attrs['shift'] = SCOPE_ALL
+            needed_shifts = SHIFT_CODES
+        else:
+            clean_shift = str(shift or '').strip().upper()
+            if clean_shift not in SHIFT_CODES:
+                raise serializers.ValidationError(
+                    {'shift': 'Shift must be A, B, or C for non-Shift-Wise schedules.'}
+                )
+            attrs['shift'] = clean_shift
+            needed_shifts = (clean_shift,)
+
+        try:
+            matched = resolve_auditor_for_schedule(
+                username=auditor_username,
+                zone=sub_line.zone,
+                sub_line=sub_line,
+                shifts_needed=needed_shifts,
+            )
+        except PeopleResolutionError as exc:
+            raise serializers.ValidationError({'auditor_username': str(exc)}) from exc
+
+        attrs['auditor_username'] = matched.username
+        attrs['auditor_user_id'] = matched.user_id
+        attrs['auditor_display_name'] = matched.display_name
+
+        return attrs
 
     def _month_bounds(self):
         today = to_local_dt(timezone.now()).date()

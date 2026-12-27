@@ -163,6 +163,7 @@ def submit_audit(payload: dict, user, *, now=None) -> tuple[Audit, bool]:
         payload.get('sub_line', ''),
     )
 
+    now_utc = now or timezone.now()
     occurrence = None
     if audit_type == AUDIT_TYPE_PLANNED:
         occ_id = payload.get('schedule_occurrence_id')
@@ -185,6 +186,16 @@ def submit_audit(payload: dict, user, *, now=None) -> tuple[Audit, bool]:
             raise ValidationError({'schedule_occurrence_id': 'Occurrence does not match the selected zone and sub-line.'})
         if occurrence.shift != shift:
             raise ValidationError({'schedule_occurrence_id': 'Occurrence shift does not match the audit shift.'})
+
+        current_audit_date = get_audit_date_for_shift(shift, now_utc)
+        if occurrence.due_date > current_audit_date:
+            raise ValidationError(
+                {
+                    'schedule_occurrence_id': (
+                        f'Cannot submit a planned audit before its scheduled due date ({occurrence.due_date.isoformat()}).'
+                    )
+                }
+            )
 
         ensure_can_submit_audit(
             user,
@@ -290,7 +301,6 @@ def submit_audit(payload: dict, user, *, now=None) -> tuple[Audit, bool]:
         total_score += raw_score
         validated_items.append((q, raw_score, option_label, note, before_photo))
 
-    now_utc = now or timezone.now()
     audit_date = get_audit_date_for_shift(shift, now_utc)
     raw_pct = compute_audit_percent(total_score, len(active_questions))
     status_val = compute_audit_status(raw_pct, critical_gate_passed)

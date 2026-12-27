@@ -10,7 +10,7 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from five_s.constants import SCOPE_ALL, SHIFT_CODES, normalize_factory_code
+from five_s.constants import ROLE_TEAM_LEADER, SCOPE_ALL, SHIFT_CODES, normalize_factory_code
 from five_s.models.audit import (
     AUDIT_TYPE_PLANNED,
     AUDIT_TYPE_RANDOM,
@@ -131,13 +131,26 @@ def submit_gemba_override(payload: dict, user, *, now=None) -> GembaOverride:
 
     assignee_username = str(payload.get('assignee_username') or '').strip()
     if assignee_username:
-        assigned = ShiftAssignment.objects.filter(
-            zone=zone,
-            username=assignee_username,
-            active=True,
-        ).first()
+        assigned = (
+            ShiftAssignment.objects.filter(
+                zone=zone,
+                role=ROLE_TEAM_LEADER,
+                shift__in=[shift, SCOPE_ALL],
+                username=assignee_username,
+                active=True,
+            )
+            .order_by('id')
+            .first()
+        )
         if assigned is None:
-            raise ValidationError({'assignee_username': f'Assignee "{assignee_username}" is not assigned to zone {zone.code}.'})
+            raise ValidationError(
+                {
+                    'assignee_username': (
+                        f'Assignee "{assignee_username}" must be an active team_leader '
+                        f'assigned to zone {zone.code}, shift {shift}.'
+                    )
+                }
+            )
         assignee_uid = assigned.user_id
         assignee_uname = assigned.username
         assignee_dname = assigned.display_name

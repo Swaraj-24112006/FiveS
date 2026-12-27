@@ -30,7 +30,10 @@ class GembaDashboardsLeaderboardCsvTests(APITestCase):
         self.fake_storage = FakeStorageBackend()
         self.aud_token = make_jwt(user_id=50, username='aud_1', role='auditor', mfs=['ALL'], shifts=['ALL'])
         self.ph_token = make_jwt(user_id=60, username='plant_head', role='plant_head', mfs=['ALL'], shifts=['ALL'])
-        self.mf1_token = make_jwt(user_id=70, username='mf1_user', role='auditor', mfs=['MF1'], shifts=['A'])
+        self.coord_token = make_jwt(user_id=40, username='coord_5s', role='coordinator', mfs=['ALL'], shifts=['ALL'])
+        self.mgr_mf1_token = make_jwt(user_id=30, username='mgr_mf1', role='mf_manager', mfs=['MF1'], shifts=['A'])
+        self.tl_mf1_token = make_jwt(user_id=10, username='tl_mf1_a', role='team_leader', mfs=['MF1'], shifts=['A'])
+        self.sup_a_token = make_jwt(user_id=20, username='sup_a', role='shift_supervisor', mfs=['ALL'], shifts=['A'])
         self.questions = list(ChecklistQuestion.objects.filter(zone__isnull=True, active=True).order_by('order'))
 
     def _upload_photo(self, token: str, kind: str, zone: str = 'MF1', shift: str = 'A') -> str:
@@ -213,8 +216,9 @@ class GembaDashboardsLeaderboardCsvTests(APITestCase):
         )
         call_command('generate_occurrences', now=fixed_utc.isoformat())
 
-        # Leaderboard checks (with fixed clock 1h after ticket creation -> in-progress TAT = 90)
+        # Leaderboard checks using coordinator (with fixed clock 1h after ticket creation -> in-progress TAT = 90)
         check_utc = fixed_utc + timedelta(hours=1)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.coord_token}')
         with patch('five_s.services.reports.timezone.now', return_value=check_utc):
             lb = self.client.get('/api/v1/five-s/leaderboard/?month=2026-12').json()
         zones_lb = {z['zone']: z for z in lb['zones']}
@@ -227,8 +231,8 @@ class GembaDashboardsLeaderboardCsvTests(APITestCase):
         self.assertIsNone(zones_lb['MF3']['rank'])
         self.assertIsNone(zones_lb['M/C']['rank'])
 
-        # Scoped dashboard check (MF1-only user sees only MF1 sub-lines and counts)
-        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.mf1_token}')
+        # Scoped dashboard check (MF1 manager sees only MF1 sub-lines and counts across all shifts)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.mgr_mf1_token}')
         with patch('five_s.services.reports.timezone.now', return_value=check_utc):
             dash_res = self.client.get('/api/v1/five-s/dashboard/summary/?date=2026-12-25&shift=A')
         self.assertEqual(dash_res.status_code, 200)
@@ -239,7 +243,7 @@ class GembaDashboardsLeaderboardCsvTests(APITestCase):
         self.assertTrue(all(c['status'] == 'PENDING' for c in pending_cells))
 
         # Verify bounded query count (no N+1) on dashboard and list endpoints
-        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.aud_token}')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.coord_token}')
         with patch('five_s.services.reports.timezone.now', return_value=check_utc):
             with self.assertNumQueries(8):
                 self.client.get('/api/v1/five-s/dashboard/summary/?date=2026-12-25')
@@ -250,7 +254,7 @@ class GembaDashboardsLeaderboardCsvTests(APITestCase):
             with self.assertNumQueries(4):
                 self.client.get('/api/v1/five-s/audits/')
 
-        # CSV export scopes to MF1 for mf1_user and neutralizes formula cells
+        # CSV export neutralizes formula cells
         csv_res = self.client.get('/api/v1/five-s/reports/daily.csv?date=2026-12-25')
         self.assertEqual(csv_res.status_code, 200)
         decoded = csv_res.content.decode('utf-8-sig')
@@ -259,12 +263,73 @@ class GembaDashboardsLeaderboardCsvTests(APITestCase):
         self.assertIn('AUDIT', sections)
         self.assertIn('TICKET', sections)
         self.assertIn('SCHEDULE', sections)
-        # Ensure formula cell starting with '=' was neutralized with leading apostrophe
         ticket_rows = [r for r in rows if r[0] == 'TICKET']
         self.assertTrue(ticket_rows[0][11].startswith("'=HYPERLINK"))
 
-        # Scope check on MF1 user CSV export
-        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.mf1_token}')
+        # Scope check on MF1 manager CSV export
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.mgr_mf1_token}')
         mf1_csv = self.client.get('/api/v1/five-s/reports/daily.csv?date=2026-12-25').content.decode('utf-8-sig')
         mf1_rows = list(csv.reader(io.StringIO(mf1_csv)))[1:]
         self.assertTrue(all(r[3] == 'MF1' for r in mf1_rows))
+
+    def test_gemba_ticket_assignee_must_be_active_zone_shift_team_leader(self):
+        ShiftAssignment.objects.create(
+            zone=self.mf1, shift='A', role='team_leader', user_id=12, username='tl_mf1_a_alt', display_name='Alt TL A'
+        )
+        ShiftAssignment.objects.create(
+            zone=self.mf1, shift='B', role='team_leader', user_id=13, username='tl_mf1_b', display_name='TL MF1 B'
+        )
+        fixed_utc = datetime(2026, 12, 25, 8, 0, tzinfo=self.ist).astimezone(ZoneInfo('UTC'))
+        cp = self._upload_photo(self.ph_token, 'override', 'MF1', 'A')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.ph_token}')
+
+        # Reject MF Manager, Coordinator, and Shift-B TL when raising a Shift-A Gemba ticket in MF1
+        for bad_assignee in ('mgr_mf1', 'coord_5s', 'tl_mf1_b', 'tl_mf2_a', 'unknown_tl'):
+            with patch('five_s.services.reports.timezone.now', return_value=fixed_utc):
+                bad_res = self.client.post(
+                    '/api/v1/five-s/gemba-overrides/',
+                    {
+                        'zone': 'MF1',
+                        'date': '2026-12-25',
+                        'shift': 'A',
+                        'outcome': 'MISMATCH_PENALTY',
+                        'category': 'SHINE',
+                        'assignee_username': bad_assignee,
+                        'counter_photo_id': cp,
+                        'remarks': 'Reject invalid Gemba owner',
+                        'client_request_id': f'b2-bad-{bad_assignee}',
+                    },
+                    format='json',
+                )
+            self.assertEqual(bad_res.status_code, 400, f'Expected 400 for {bad_assignee}, got {bad_res.content}')
+            self.assertIn('assignee_username', bad_res.json())
+
+        # Assign valid active MF1 Shift-A TL -> that TL can close the ticket
+        with patch('five_s.services.reports.timezone.now', return_value=fixed_utc):
+            ok_res = self.client.post(
+                '/api/v1/five-s/gemba-overrides/',
+                {
+                    'zone': 'MF1',
+                    'date': '2026-12-25',
+                    'shift': 'A',
+                    'outcome': 'MISMATCH_PENALTY',
+                    'category': 'SHINE',
+                    'assignee_username': 'tl_mf1_a_alt',
+                    'counter_photo_id': cp,
+                    'remarks': 'Assigned to alternate Shift A TL',
+                    'client_request_id': 'b2-ok-1',
+                },
+                format='json',
+            )
+        self.assertEqual(ok_res.status_code, 201, ok_res.content)
+        tid = ok_res.json()['ticket_id']
+        alt_tl_token = make_jwt(user_id=12, username='tl_mf1_a_alt', role='team_leader', mfs=['MF1'], shifts=['A'])
+        after_id = self._upload_photo(alt_tl_token, 'after', 'MF1', 'A')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {alt_tl_token}')
+        close_res = self.client.post(
+            f'/api/v1/five-s/tickets/{tid}/submit-closure/',
+            {'after_photo_id': after_id, 'closure_notes': 'Cleared and fixed Gemba mismatch'},
+            format='json',
+        )
+        self.assertEqual(close_res.status_code, 200, close_res.content)
+        self.assertEqual(close_res.json()['status'], 'PENDING_VERIFICATION')

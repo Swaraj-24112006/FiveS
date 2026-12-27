@@ -3,10 +3,12 @@
 import csv
 from pathlib import Path
 
+from django.conf import settings
 from django.db import transaction
 
 from five_s.constants import (
     FIVE_S_ROLES,
+    ROLE_AUDITOR,
     SCOPE_ALL,
     SHIFT_CODES,
     normalize_factory_code,
@@ -383,6 +385,27 @@ def run_seed_five_s() -> dict[str, int]:
         'questions_created': questions_created,
         'options_created': options_created,
     }
+
+
+def seed_dev_auditor_assignment() -> bool:
+    """Create the local dev_auditor ShiftAssignment ONLY in DEBUG standalone devauth mode."""
+    if not getattr(settings, 'DEBUG', False) or 'devauth' not in getattr(settings, 'INSTALLED_APPS', ()):
+        raise PermissionError(
+            'Refusing to seed dev_auditor outside DEBUG standalone mode with devauth installed.'
+        )
+    _, created = ShiftAssignment.objects.get_or_create(
+        zone=None,
+        sub_line=None,
+        shift=SCOPE_ALL,
+        role=ROLE_AUDITOR,
+        username='dev_auditor',
+        defaults={
+            'user_id': 3,
+            'display_name': 'Dev Quality Auditor',
+            'active': True,
+        },
+    )
+    return created
 
 
 @transaction.atomic

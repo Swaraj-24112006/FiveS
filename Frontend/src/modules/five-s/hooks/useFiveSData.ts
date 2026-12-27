@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { FiveSRole } from '../../../lib/auth';
 import { ApiError } from '../api/client';
 import { fiveSApi } from '../api/fiveSApi';
 import type {
@@ -12,7 +13,15 @@ import type {
   ZoneItem,
 } from '../types';
 
-export function useFiveSData(selectedDate: string, shiftFilter: ShiftCode | 'ALL') {
+export function isManagementRole(role?: FiveSRole | ''): boolean {
+  return role === 'coordinator' || role === 'plant_head' || role === 'mf_manager';
+}
+
+export function useFiveSData(
+  selectedDate: string,
+  shiftFilter: ShiftCode | 'ALL',
+  role?: FiveSRole | ''
+) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<{ status?: number; message: string } | null>(null);
 
@@ -29,6 +38,7 @@ export function useFiveSData(selectedDate: string, shiftFilter: ShiftCode | 'ALL
   const reloadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
+    const canViewDashboard = isManagementRole(role);
     try {
       const [
         zonesRes,
@@ -42,7 +52,9 @@ export function useFiveSData(selectedDate: string, shiftFilter: ShiftCode | 'ALL
         myDueRes,
       ] = await Promise.all([
         fiveSApi.getZones(),
-        fiveSApi.getDashboardSummary(selectedDate, shiftFilter),
+        canViewDashboard
+          ? fiveSApi.getDashboardSummary(selectedDate, shiftFilter)
+          : Promise.resolve(null),
         fiveSApi.getAudits(selectedDate, shiftFilter),
         fiveSApi.getTickets(shiftFilter !== 'ALL' ? { shift: shiftFilter } : undefined),
         fiveSApi.getMyActionTickets(),
@@ -69,7 +81,7 @@ export function useFiveSData(selectedDate: string, shiftFilter: ShiftCode | 'ALL
     } finally {
       setLoading(false);
     }
-  }, [selectedDate, shiftFilter]);
+  }, [selectedDate, shiftFilter, role]);
 
   useEffect(() => {
     reloadAll();

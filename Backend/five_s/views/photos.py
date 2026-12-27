@@ -1,16 +1,16 @@
-from django.db.models import Q
 from django.http import HttpResponse
 from rest_framework import serializers, status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from five_s.constants import ROLE_COORDINATOR, normalize_factory_code
-from five_s.models.audit import CAPA_STATUS_ESCALATED, CapaTicket
+from five_s.constants import normalize_factory_code
 from five_s.models.photo import Photo
 from five_s.permissions import HasAnyFiveSRole, require_scope
 from five_s.services.photos import create_photo_upload
 from five_s.services.storage import get_storage_backend
+from five_s.services.visibility import can_view_photo
 
 
 class PhotoSerializer(serializers.ModelSerializer):
@@ -71,19 +71,8 @@ class PhotoDownloadView(APIView):
         except Photo.DoesNotExist:
             return Response({'detail': 'Photo not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        if (
-            request.user.five_s_role == ROLE_COORDINATOR
-            and request.user.has_factory_scope(photo.zone.code)
-            and not request.user.has_shift_scope(photo.shift)
-            and CapaTicket.objects.filter(
-                Q(before_photo=photo) | Q(after_photo=photo) | Q(events__photo=photo),
-                status=CAPA_STATUS_ESCALATED,
-                zone=photo.zone,
-            ).exists()
-        ):
-            require_scope(request.user, photo.zone.code)
-        else:
-            require_scope(request.user, photo.zone.code, photo.shift)
+        if not can_view_photo(request.user, photo):
+            raise PermissionDenied('You do not have permission to view this photo.')
         storage = get_storage_backend()
         data = storage.get_object_bytes(photo.object_key)
         response = HttpResponse(data, content_type=photo.content_type)

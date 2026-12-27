@@ -193,7 +193,7 @@ export const AuditHeaderCard: React.FC<AuditHeaderCardProps> = ({
           >
             <option value="">Select an open scheduled occurrence...</option>
             {myDueOccurrences.map((occ) => (
-              <option key={occ.id} value={occ.id}>
+              <option key={occ.id} value={occ.id} disabled={occ.status === 'UPCOMING'}>
                 {occ.schedule_code} · {occ.sub_line} · Shift {occ.shift} · {occ.due_date} ({occ.status})
               </option>
             ))}

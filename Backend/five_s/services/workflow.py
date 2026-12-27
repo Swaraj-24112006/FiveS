@@ -39,7 +39,16 @@ def _format_duration_minutes(total_minutes: int) -> str:
 def compute_ticket_tat(ticket: CapaTicket, *, now=None) -> dict:
     """Compute turnaround metrics and 0-100 TAT mark for a ticket."""
     now_utc = now or timezone.now()
-    end_dt = ticket.after_submitted_at or now_utc
+    is_submitted = ticket.after_submitted_at is not None
+    supervisor_timeout_case = bool(
+        ticket.escalated_unverified_by_supervisor and ticket.tl_submitted_at is not None
+    )
+    tat_submitted = is_submitted or supervisor_timeout_case
+    end_dt = (
+        ticket.tl_submitted_at
+        if supervisor_timeout_case
+        else (ticket.after_submitted_at or now_utc)
+    )
 
     actual_seconds = max(0.0, (end_dt - ticket.created_at).total_seconds())
     target_seconds = max(1.0, (ticket.target_closure_at - ticket.created_at).total_seconds())
@@ -47,13 +56,12 @@ def compute_ticket_tat(ticket: CapaTicket, *, now=None) -> dict:
     target_minutes = max(1, round(target_seconds / 60.0))
 
     ratio = actual_seconds / target_seconds
-    is_submitted = ticket.after_submitted_at is not None
-    is_overdue = (not is_submitted) and (now_utc > ticket.target_closure_at)
+    is_overdue = (not tat_submitted) and (now_utc > ticket.target_closure_at)
 
-    if ticket.status == CAPA_STATUS_ESCALATED and not is_submitted:
+    if ticket.status == CAPA_STATUS_ESCALATED and not tat_submitted:
         band = 'ESCALATED'
         base_mark = 45
-    elif not is_submitted and not is_overdue:
+    elif not tat_submitted and not is_overdue:
         band = 'IN_PROGRESS'
         base_mark = 90
     elif ratio <= 0.5:
@@ -70,7 +78,7 @@ def compute_ticket_tat(ticket: CapaTicket, *, now=None) -> dict:
         base_mark = 30
 
     rework_penalty = (ticket.rework_count or 0) * 15
-    escalation_penalty = 10 if ticket.escalated_at is not None else 0
+    escalation_penalty = 10 if (ticket.escalated_at is not None and not supervisor_timeout_case) else 0
     tat_mark = max(0, min(100, base_mark - rework_penalty - escalation_penalty))
 
     return {
@@ -78,7 +86,7 @@ def compute_ticket_tat(ticket: CapaTicket, *, now=None) -> dict:
         'target_minutes': target_minutes,
         'formatted_actual': _format_duration_minutes(actual_minutes),
         'formatted_target': _format_duration_minutes(target_minutes),
-        'is_overdue': is_overdue or ticket.status == CAPA_STATUS_ESCALATED,
+        'is_overdue': is_overdue or (ticket.status == CAPA_STATUS_ESCALATED and not is_submitted),
         'ratio': round(ratio, 4),
         'band': band,
         'tat_mark': tat_mark,
@@ -156,6 +164,8 @@ def submit_ticket_closure(
     ticket.status = to_status
     ticket.after_photo = after_photo
     ticket.after_submitted_at = now_utc
+    if from_status == CAPA_STATUS_OPEN:
+        ticket.tl_submitted_at = now_utc
     ticket.after_uploaded_by_user_id = user.user_id
     ticket.after_uploaded_by_username = user.username
     ticket.after_uploaded_by_display_name = user.display_name
@@ -269,6 +279,8 @@ def reject_ticket(ticket_id: int, *, reason: str, user, now=None) -> CapaTicket:
     ticket.rework_count = (ticket.rework_count or 0) + 1
     ticket.after_photo = None
     ticket.after_submitted_at = None
+    if from_status == CAPA_STATUS_PENDING_VERIFY:
+        ticket.tl_submitted_at = None
     ticket.after_uploaded_by_user_id = None
     ticket.after_uploaded_by_username = ''
     ticket.after_uploaded_by_display_name = ''
@@ -297,6 +309,7 @@ def escalate_ticket(
     reason: str,
     user=None,
     is_system: bool = False,
+    from_verification_timeout: bool = False,
     now=None,
 ) -> CapaTicket:
     ticket = _lock_ticket(ticket_id)
@@ -318,6 +331,10 @@ def escalate_ticket(
     actor_uid = None if is_system else user.user_id
     actor_username = 'system' if is_system else user.username
     actor_display = 'System Escalation' if is_system else user.display_name
+
+    if from_verification_timeout and from_status == CAPA_STATUS_PENDING_VERIFY:
+        ticket.tl_submitted_at = ticket.tl_submitted_at or ticket.after_submitted_at
+        ticket.escalated_unverified_by_supervisor = True
 
     ticket.status = CAPA_STATUS_ESCALATED
     ticket.escalated_at = now_utc

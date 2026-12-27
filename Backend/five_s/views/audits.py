@@ -1,21 +1,28 @@
+from django.db.models import BooleanField, Prefetch, Value
 from rest_framework import status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from five_s.constants import SCOPE_ALL, normalize_factory_code
-from five_s.models.audit import Audit
+from five_s.constants import normalize_factory_code
+from five_s.models.audit import Audit, CapaTicket
 from five_s.permissions import HasAnyFiveSRole, require_scope
 from five_s.serializers.audit import AuditSerializer, CapaTicketSerializer
 from five_s.services.audits import create_quick_ticket, submit_audit
+from five_s.services.visibility import can_view_audit, visible_audits, visible_tickets
 
 
-def scope_audit_queryset(qs, user):
-    if SCOPE_ALL not in user.five_s_mfs:
-        qs = qs.filter(zone__code__in=list(user.five_s_mfs))
-    if SCOPE_ALL not in user.five_s_shifts:
-        qs = qs.filter(shift__in=list(user.five_s_shifts))
-    return qs
+def _tickets_prefetch_for_user(user) -> Prefetch:
+    ticket_qs = (
+        visible_tickets(
+            user,
+            CapaTicket.objects.select_related('zone', 'sub_line', 'audit', 'before_photo', 'after_photo')
+            .annotate(can_view_audit=Value(True, output_field=BooleanField()))
+            .order_by('id'),
+        )
+    )
+    return Prefetch('tickets', queryset=ticket_qs, to_attr='visible_tickets_list')
 
 
 class AuditListCreateView(APIView):
@@ -27,15 +34,11 @@ class AuditListCreateView(APIView):
             .prefetch_related(
                 'items',
                 'items__before_photo',
-                'tickets',
-                'tickets__zone',
-                'tickets__sub_line',
-                'tickets__before_photo',
-                'tickets__after_photo',
+                _tickets_prefetch_for_user(request.user),
             )
             .order_by('-submitted_at', '-id')
         )
-        qs = scope_audit_queryset(qs, request.user)
+        qs = visible_audits(request.user, qs)
 
         date_param = request.query_params.get('date')
         if date_param:
@@ -64,13 +67,13 @@ class AuditListCreateView(APIView):
 
         paginator = PageNumberPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
-        serializer = AuditSerializer(page, many=True)
+        serializer = AuditSerializer(page, many=True, context={'request': request})
         return paginator.get_paginated_response(serializer.data)
 
     def post(self, request):
         audit, created = submit_audit(request.data, request.user)
         return Response(
-            AuditSerializer(audit).data,
+            AuditSerializer(audit, context={'request': request}).data,
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
@@ -82,14 +85,19 @@ class AuditDetailView(APIView):
         try:
             audit = (
                 Audit.objects.select_related('zone', 'sub_line', 'overview_photo', 'critical_gate_photo')
-                .prefetch_related('items', 'tickets')
+                .prefetch_related(
+                    'items',
+                    'items__before_photo',
+                    _tickets_prefetch_for_user(request.user),
+                )
                 .get(pk=pk)
             )
         except Audit.DoesNotExist:
             return Response({'detail': 'Audit not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        require_scope(request.user, audit.zone.code, audit.shift)
-        return Response(AuditSerializer(audit).data)
+        if not can_view_audit(request.user, audit.id):
+            raise PermissionDenied('You do not have permission to view this audit.')
+        return Response(AuditSerializer(audit, context={'request': request}).data)
 
 
 class QuickTicketCreateView(APIView):
@@ -98,6 +106,6 @@ class QuickTicketCreateView(APIView):
     def post(self, request):
         ticket, created = create_quick_ticket(request.data, request.user)
         return Response(
-            CapaTicketSerializer(ticket).data,
+            CapaTicketSerializer(ticket, context={'request': request}).data,
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )

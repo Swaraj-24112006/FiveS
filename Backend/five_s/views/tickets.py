@@ -1,4 +1,4 @@
-from django.db.models import Case, IntegerField, Q, Value, When
+from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, When
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.pagination import PageNumberPagination
@@ -11,7 +11,6 @@ from five_s.constants import (
     ROLE_PLANT_HEAD,
     ROLE_SHIFT_SUPERVISOR,
     ROLE_TEAM_LEADER,
-    SCOPE_ALL,
     normalize_factory_code,
 )
 from five_s.models.audit import (
@@ -19,10 +18,12 @@ from five_s.models.audit import (
     CAPA_STATUS_ESCALATED,
     CAPA_STATUS_OPEN,
     CAPA_STATUS_PENDING_VERIFY,
+    Audit,
     CapaTicket,
 )
 from five_s.permissions import HasAnyFiveSRole, require_scope
 from five_s.serializers.audit import CapaTicketDetailSerializer, CapaTicketSerializer
+from five_s.services.visibility import can_view_ticket, visible_audits, visible_tickets
 from five_s.services.workflow import (
     approve_ticket,
     escalate_ticket,
@@ -31,15 +32,12 @@ from five_s.services.workflow import (
 )
 
 
-def scope_ticket_queryset(qs, user):
-    if SCOPE_ALL not in user.five_s_mfs:
-        qs = qs.filter(zone__code__in=list(user.five_s_mfs))
-    if SCOPE_ALL not in user.five_s_shifts:
-        if user.five_s_role == ROLE_COORDINATOR:
-            qs = qs.filter(Q(shift__in=list(user.five_s_shifts)) | Q(status=CAPA_STATUS_ESCALATED))
-        else:
-            qs = qs.filter(shift__in=list(user.five_s_shifts))
-    return qs
+def _with_visible_audit_flag(qs, user):
+    return qs.annotate(
+        can_view_audit=Exists(
+            visible_audits(user, Audit.objects.filter(pk=OuterRef('audit_id')))
+        )
+    )
 
 
 class TicketListView(APIView):
@@ -59,7 +57,7 @@ class TicketListView(APIView):
             )
             .order_by('status_rank', '-created_at', '-id')
         )
-        qs = scope_ticket_queryset(qs, request.user)
+        qs = _with_visible_audit_flag(visible_tickets(request.user, qs), request.user)
 
         zone_param = request.query_params.get('zone')
         if zone_param:
@@ -98,7 +96,9 @@ class TicketListView(APIView):
 
         paginator = PageNumberPagination()
         page = paginator.paginate_queryset(qs, request, view=self)
-        return paginator.get_paginated_response(CapaTicketSerializer(page, many=True).data)
+        return paginator.get_paginated_response(
+            CapaTicketSerializer(page, many=True, context={'request': request}).data
+        )
 
 
 class TicketDetailView(APIView):
@@ -114,11 +114,9 @@ class TicketDetailView(APIView):
         except CapaTicket.DoesNotExist:
             return Response({'detail': 'Ticket not found.'}, status=404)
 
-        if ticket.status == CAPA_STATUS_ESCALATED and request.user.five_s_role == ROLE_COORDINATOR:
-            require_scope(request.user, ticket.zone.code)
-        else:
-            require_scope(request.user, ticket.zone.code, ticket.shift)
-        return Response(CapaTicketDetailSerializer(ticket).data)
+        if not can_view_ticket(request.user, ticket.id):
+            raise PermissionDenied('You do not have permission to view this ticket.')
+        return Response(CapaTicketDetailSerializer(ticket, context={'request': request}).data)
 
 
 class TicketMyActionsView(APIView):
@@ -126,8 +124,11 @@ class TicketMyActionsView(APIView):
 
     def get(self, request):
         user = request.user
-        qs = scope_ticket_queryset(
-            CapaTicket.objects.select_related('zone', 'sub_line', 'audit', 'before_photo', 'after_photo'),
+        qs = _with_visible_audit_flag(
+            visible_tickets(
+                user,
+                CapaTicket.objects.select_related('zone', 'sub_line', 'audit', 'before_photo', 'after_photo'),
+            ),
             user,
         )
         role = user.five_s_role
@@ -150,7 +151,7 @@ class TicketMyActionsView(APIView):
             qs = qs.filter(initiator_username=user.username).exclude(status=CAPA_STATUS_CLOSED)
 
         qs = qs.order_by('-created_at', '-id')
-        return Response(CapaTicketSerializer(qs, many=True).data)
+        return Response(CapaTicketSerializer(qs, many=True, context={'request': request}).data)
 
 
 class TicketSubmitClosureView(APIView):
@@ -163,7 +164,7 @@ class TicketSubmitClosureView(APIView):
             closure_notes=request.data.get('closure_notes', ''),
             user=request.user,
         )
-        return Response(CapaTicketDetailSerializer(ticket).data)
+        return Response(CapaTicketDetailSerializer(ticket, context={'request': request}).data)
 
 
 class TicketApproveView(APIView):
@@ -175,7 +176,7 @@ class TicketApproveView(APIView):
             note=request.data.get('note', ''),
             user=request.user,
         )
-        return Response(CapaTicketDetailSerializer(ticket).data)
+        return Response(CapaTicketDetailSerializer(ticket, context={'request': request}).data)
 
 
 class TicketRejectView(APIView):
@@ -187,7 +188,7 @@ class TicketRejectView(APIView):
             reason=request.data.get('reason', ''),
             user=request.user,
         )
-        return Response(CapaTicketDetailSerializer(ticket).data)
+        return Response(CapaTicketDetailSerializer(ticket, context={'request': request}).data)
 
 
 class TicketEscalateView(APIView):
@@ -199,4 +200,4 @@ class TicketEscalateView(APIView):
             reason=request.data.get('reason', ''),
             user=request.user,
         )
-        return Response(CapaTicketDetailSerializer(ticket).data)
+        return Response(CapaTicketDetailSerializer(ticket, context={'request': request}).data)

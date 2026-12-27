@@ -27,7 +27,7 @@ import { PhotoLightbox } from './components/PhotoLightbox';
 import { PlannedScheduleView } from './components/PlannedScheduleView';
 import type { AnalyticsChartView } from './components/PlantVisualAnalytics';
 import { StandardsConfigView } from './components/StandardsConfigView';
-import { useFiveSData } from './hooks/useFiveSData';
+import { isManagementRole, useFiveSData } from './hooks/useFiveSData';
 import type { CapaTicketItem, OccurrenceItem, ShiftCode, ZoneCode } from './types';
 import { getTodayIstDateStr } from './utils/assets';
 
@@ -35,7 +35,8 @@ type ActiveTab = 'DASHBOARD' | 'LEADERBOARD' | 'AUDIT' | 'PLANNED' | 'CAPA' | 'S
 
 export const FiveSModule: React.FC = () => {
   const user = getUser();
-  const [activeTab, setActiveTab] = useState<ActiveTab>('DASHBOARD');
+  const canViewManagement = isManagementRole(user?.five_s_role);
+  const [activeTab, setActiveTab] = useState<ActiveTab>(canViewManagement ? 'DASHBOARD' : 'CAPA');
   const [chartView, setChartView] = useState<AnalyticsChartView>('FLOOR_MAP');
   const [selectedDate, setSelectedDate] = useState<string>(getTodayIstDateStr());
   const [shiftFilter, setShiftFilter] = useState<ShiftCode | 'ALL'>('ALL');
@@ -70,9 +71,10 @@ export const FiveSModule: React.FC = () => {
     occurrences,
     myDueOccurrences,
     reloadAll,
-  } = useFiveSData(selectedDate, shiftFilter);
+  } = useFiveSData(selectedDate, shiftFilter, user?.five_s_role);
 
   const openDashboardChart = (view: AnalyticsChartView) => {
+    if (!canViewManagement) return;
     setChartView(view);
     setActiveTab('DASHBOARD');
   };
@@ -159,9 +161,11 @@ export const FiveSModule: React.FC = () => {
             <option value="B">Shift B</option>
             <option value="C">Shift C</option>
           </select>
-          <Button type="button" size="sm" variant="success" onClick={handleExportCsv}>
-            <Download className="w-3.5 h-3.5" /> CSV
-          </Button>
+          {canViewManagement && (
+            <Button type="button" size="sm" variant="success" onClick={handleExportCsv}>
+              <Download className="w-3.5 h-3.5" /> CSV
+            </Button>
+          )}
         </div>
       </div>
 
@@ -170,31 +174,37 @@ export const FiveSModule: React.FC = () => {
           className="hidden md:flex flex-col w-[205px] shrink-0 border-r py-2.5 px-2 gap-0.5 select-none"
           style={{ backgroundColor: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)', color: 'var(--text-sidebar)' }}
         >
-          <div className="px-2.5 py-1 text-[10px] font-bold opacity-70">Views & analytics</div>
-          {[
-            { label: 'Plant floor map', icon: <MapIcon className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'FLOOR_MAP', onClick: () => openDashboardChart('FLOOR_MAP') },
-            { label: '5S status bars', icon: <BarChart3 className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'BAR_STATUS', onClick: () => openDashboardChart('BAR_STATUS') },
-            { label: 'Score heat map', icon: <Flame className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'HEAT_MAP', onClick: () => openDashboardChart('HEAT_MAP') },
-            { label: 'Pillar radar', icon: <Radar className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'RADAR', onClick: () => openDashboardChart('RADAR') },
-            { label: 'Trend report', icon: <TrendingUp className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'MNG_TREND', onClick: () => openDashboardChart('MNG_TREND') },
-            { label: 'Leaderboard', icon: <Trophy className="w-3.5 h-3.5" />, active: activeTab === 'LEADERBOARD', onClick: () => setActiveTab('LEADERBOARD') },
-          ].map((nav) => (
-            <button
-              key={nav.label}
-              type="button"
-              onClick={nav.onClick}
-              className="w-full px-2.5 py-1.5 rounded text-left text-[11px] font-semibold flex items-center gap-2 cursor-pointer"
-              style={{
-                backgroundColor: nav.active ? 'var(--bg-topbar)' : 'transparent',
-                color: nav.active ? 'var(--text-on-accent)' : 'var(--text-sidebar)',
-              }}
-            >
-              {nav.icon}
-              <span>{nav.label}</span>
-            </button>
-          ))}
-
-          <div className="px-2.5 pt-3 pb-1 text-[10px] font-bold opacity-70">Workflow & audits</div>
+          {canViewManagement && (
+            <>
+              <div className="px-2.5 py-1 text-[10px] font-bold opacity-70">Views & analytics</div>
+              {[
+                { label: 'Plant floor map', icon: <MapIcon className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'FLOOR_MAP', onClick: () => openDashboardChart('FLOOR_MAP') },
+                { label: '5S status bars', icon: <BarChart3 className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'BAR_STATUS', onClick: () => openDashboardChart('BAR_STATUS') },
+                { label: 'Score heat map', icon: <Flame className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'HEAT_MAP', onClick: () => openDashboardChart('HEAT_MAP') },
+                { label: 'Pillar radar', icon: <Radar className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'RADAR', onClick: () => openDashboardChart('RADAR') },
+                { label: 'Trend report', icon: <TrendingUp className="w-3.5 h-3.5" />, active: activeTab === 'DASHBOARD' && chartView === 'MNG_TREND', onClick: () => openDashboardChart('MNG_TREND') },
+                { label: 'Leaderboard', icon: <Trophy className="w-3.5 h-3.5" />, active: activeTab === 'LEADERBOARD', onClick: () => setActiveTab('LEADERBOARD') },
+              ].map((nav) => (
+                <button
+                  key={nav.label}
+                  type="button"
+                  onClick={nav.onClick}
+                  className="w-full px-2.5 py-1.5 rounded text-left text-[11px] font-semibold flex items-center gap-2 cursor-pointer"
+                  style={{
+                    backgroundColor: nav.active ? 'var(--bg-topbar)' : 'transparent',
+                    color: nav.active ? 'var(--text-on-accent)' : 'var(--text-sidebar)',
+                  }}
+                >
+                  {nav.icon}
+                  <span>{nav.label}</span>
+                </button>
+              ))}
+              <div className="px-2.5 pt-3 pb-1 text-[10px] font-bold opacity-70">Workflow & audits</div>
+            </>
+          )}
+          {!canViewManagement && (
+            <div className="px-2.5 py-1 text-[10px] font-bold opacity-70">Workflow & audits</div>
+          )}
           <button
             type="button"
             onClick={() => setActiveTab('CAPA')}
@@ -292,7 +302,7 @@ export const FiveSModule: React.FC = () => {
                 Retry
               </Button>
             </div>
-          ) : activeTab === 'DASHBOARD' && dashboard ? (
+          ) : activeTab === 'DASHBOARD' && canViewManagement && dashboard ? (
             <CommandDashboard
               role={user.five_s_role}
               dashboard={dashboard}
@@ -307,7 +317,7 @@ export const FiveSModule: React.FC = () => {
               onNavigateTab={setActiveTab}
               onExportCsv={handleExportCsv}
             />
-          ) : activeTab === 'LEADERBOARD' ? (
+          ) : activeTab === 'LEADERBOARD' && canViewManagement ? (
             <LeaderboardView zones={zones} onStartAuditForZone={(z) => handleStartAuditForSubLine(z)} />
           ) : activeTab === 'AUDIT' ? (
             <AuditWizard
@@ -319,7 +329,7 @@ export const FiveSModule: React.FC = () => {
               myDueOccurrences={myDueOccurrences}
               onSubmitted={async () => {
                 setLinkedOccurrence(null);
-                setActiveTab('DASHBOARD');
+                setActiveTab(canViewManagement ? 'DASHBOARD' : 'CAPA');
                 await reloadAll();
               }}
               onNotify={notify}
@@ -336,7 +346,14 @@ export const FiveSModule: React.FC = () => {
               onRefresh={reloadAll}
               onNotify={notify}
             />
-          ) : activeTab === 'CAPA' ? (
+          ) : activeTab === 'STANDARDS' ? (
+            <StandardsConfigView
+              user={user}
+              zones={zones}
+              onNotify={notify}
+              onInspectPhoto={(opts) => setLightbox(opts)}
+            />
+          ) : (
             <CapaTracker
               user={user}
               zones={zones}
@@ -347,29 +364,30 @@ export const FiveSModule: React.FC = () => {
               onNotify={notify}
               onInspectPhoto={(opts) => setLightbox(opts)}
             />
-          ) : (
-            <StandardsConfigView
-              user={user}
-              zones={zones}
-              onNotify={notify}
-              onInspectPhoto={(opts) => setLightbox(opts)}
-            />
           )}
         </main>
       </div>
 
       <nav
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t grid grid-cols-5 h-[52px]"
+        className={`md:hidden fixed bottom-0 inset-x-0 z-30 border-t grid h-[52px] ${canViewManagement ? 'grid-cols-5' : 'grid-cols-4'}`}
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         aria-label="Mobile navigation"
       >
-        {[
-          { tab: 'DASHBOARD' as const, label: 'Floor', icon: <MapIcon className="w-4 h-4" /> },
-          { tab: 'LEADERBOARD' as const, label: 'Leaders', icon: <Trophy className="w-4 h-4" /> },
-          { tab: 'AUDIT' as const, label: 'Audit', icon: <ClipboardCheck className="w-4 h-4" /> },
-          { tab: 'PLANNED' as const, label: 'Planned', icon: <CalendarClock className="w-4 h-4" /> },
-          { tab: 'CAPA' as const, label: `CAPA (${openCapaCount})`, icon: <Wrench className="w-4 h-4" /> },
-        ].map((item) => (
+        {(canViewManagement
+          ? [
+              { tab: 'DASHBOARD' as const, label: 'Floor', icon: <MapIcon className="w-4 h-4" /> },
+              { tab: 'LEADERBOARD' as const, label: 'Leaders', icon: <Trophy className="w-4 h-4" /> },
+              { tab: 'AUDIT' as const, label: 'Audit', icon: <ClipboardCheck className="w-4 h-4" /> },
+              { tab: 'PLANNED' as const, label: 'Planned', icon: <CalendarClock className="w-4 h-4" /> },
+              { tab: 'CAPA' as const, label: `CAPA (${openCapaCount})`, icon: <Wrench className="w-4 h-4" /> },
+            ]
+          : [
+              { tab: 'CAPA' as const, label: `CAPA (${openCapaCount})`, icon: <Wrench className="w-4 h-4" /> },
+              { tab: 'AUDIT' as const, label: 'Audit', icon: <ClipboardCheck className="w-4 h-4" /> },
+              { tab: 'PLANNED' as const, label: 'Planned', icon: <CalendarClock className="w-4 h-4" /> },
+              { tab: 'STANDARDS' as const, label: 'Standards', icon: <ShieldCheck className="w-4 h-4" /> },
+            ]
+        ).map((item) => (
           <button
             key={item.tab}
             type="button"
